@@ -34,7 +34,7 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     (
         "new",
         "New",
-        "emblem-new-symbolic",
+        "starred-symbolic",
         "Unplayed episodes show up here.",
     ),
     (
@@ -1943,6 +1943,7 @@ fn episode_list() -> gtk::ListBox {
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::None);
+    list.set_valign(gtk::Align::Start);
     list
 }
 
@@ -1950,7 +1951,7 @@ fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
     let status = adw::StatusPage::new();
     status.set_title("Nothing here");
     status.set_description(Some(empty));
-    status.set_icon_name(Some("podcast-gtk-symbolic"));
+    status.set_icon_name(Some("io.github.isyourbrainfoss.PodcastGtk-symbolic"));
     let clamp = adw::Clamp::new();
     clamp.set_maximum_size(720);
     clamp.set_margin_top(12);
@@ -2009,10 +2010,10 @@ fn clear(list: &gtk::ListBox) {
 }
 
 fn set_empty(list: &gtk::ListBox, empty: bool) {
+    // The ScrolledWindow wraps the Clamp in a GtkViewport, so walk up to the
+    // nearest Stack instead of counting parents.
     let Some(stack) = list
-        .parent()
-        .and_then(|w| w.parent())
-        .and_then(|w| w.parent())
+        .ancestor(gtk::Stack::static_type())
         .and_downcast::<gtk::Stack>()
     else {
         return;
