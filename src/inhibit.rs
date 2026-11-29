@@ -2,9 +2,10 @@
 //! Keep audio alive while a podcast is playing.
 //!
 //! Two inhibitors run together:
-//! - `GApplication` inhibit for idle and suspend, plus `hold()` so hiding the
-//!   window does not quit the process.
-//! - The XDG desktop portal Inhibit (idle | suspend) when a session bus exists.
+//! - `GApplication` inhibit for suspend only (not idle), plus `hold()` so hiding
+//!   the window does not quit the process.
+//! - The XDG desktop portal Inhibit for suspend only, when a session bus exists.
+//!   Idle is not requested, so a phone screen can still blank and lock.
 //!
 //! A cookie of 0 means the window system refused the GTK inhibit. That cookie
 //! is never passed to `uninhibit`. Portal errors are ignored. This has not

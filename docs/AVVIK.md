@@ -28,8 +28,8 @@ GNOME Podcasts requires GTK 4.15.3 and libadwaita 1.8, which is outside the GNOM
 | File | sha256 |
 |---|---|
 | `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `README.md` | `1ffb3416fc6be0ad5405fb6142cc80ba9405800d556d8c5c4e094992ed1db88a` |
-| `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `34958f941ad714086098ed79d68315dab71cef9252ff93811694e03a92c526da` |
+| `README.md` | `825764aa20e3a33e2c05c3af92bc7e687664010ae72c23e55bd4191d42e5b1d6` |
+| `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `f7fc35b2daf688c609fbded6406d94c152425d9d2fe14e1ad929b30747b445dc` |
 
 ### Off switch
 
@@ -111,10 +111,10 @@ On Phosh, the device can suspend after the screen locks, which stops audio in an
 
 | File | sha256 |
 |---|---|
-| `src/inhibit.rs` | `ff8f4d4eecc6b52befd27ecd6f4d40bc8b829e5a905518d2ec11821ab3b02d98` |
+| `src/inhibit.rs` | `8d7d474d99723847ccde54e8f5f88da08699bf50494d714de696f6d62b44aa5c` |
 | `src/mpris.rs` | `1b632cb040cf60915cb273c12b5ccd6b4bd3591370f1a168d527e9463ec827b4` |
 | `src/window.rs` | `901d5a17f46971250e82f6513b328a28707028377c1b8abe73c19456b2c22ff7` |
-| `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `0f19034db71f57bd0a115d46077248450b63c6cd0ccd3eacf7840ae59ae8a6d3` |
+| `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 
 ### Off switch
 
@@ -170,7 +170,7 @@ Revert `src/player.rs` to a GstPlay backend only on a GStreamer that still expos
 
 ### What
 
-The manifest is GNOME 51, SDK extension `org.freedesktop.Sdk.Extension.rust-stable` (CI installs 26.08), Meson, and vendored crates in `build-aux/flatpak/cargo-sources.json`. The build sets `CARGO_NET_OFFLINE`. Finish arguments are Wayland, fallback X11, IPC, network, PulseAudio, DRI, the two MPRIS names, and talk access to `org.freedesktop.portal.Desktop`. There is no `--device=all` and no home filesystem.
+The manifest is GNOME 51, SDK extension `org.freedesktop.Sdk.Extension.rust-stable` (CI installs 26.08), Meson, and vendored crates in `build-aux/flatpak/cargo-sources.json`. The build sets `CARGO_NET_OFFLINE`. Finish arguments are Wayland, fallback X11, IPC, network, PulseAudio, DRI, and the two MPRIS names. There is no `--device=all`, no home filesystem, and no extra portal talk-name (the sandbox already reaches xdg-desktop-portal).
 
 CI tests on Ubuntu 24.04 (fmt, `cargo test --locked`, clippy, xvfb screenshots) and builds Flatpak for x86_64 and aarch64. A `v*` tag attaches `io.github.isyourbrainfoss.PodcastGtk-<arch>.flatpak` and the `.sha256` to the GitHub Release, and dispatches `app-updated` to `isyourbrainfoss/flatpak` when `FLATPAK_DISPATCH_TOKEN` is set. No `v*` tag was created here. The app is not published.
 
@@ -195,7 +195,7 @@ The shared remote and the phone both expect this shape. Vendored sources let the
 
 | File | sha256 |
 |---|---|
-| `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `0f19034db71f57bd0a115d46077248450b63c6cd0ccd3eacf7840ae59ae8a6d3` |
+| `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 | `build-aux/flatpak/cargo-sources.json` | `4d22211107fe272b508d2a6b54dfbda7cb03385aff6a1ce2441a394592d94571` |
 | `.github/workflows/ci.yml` | `031c804a67371d07ad7274be78de331297b86c603c56b295d143890845cd04fb` |
 | `meson.build` | `fef94a55995f8482a02f934bbcaae6edcd016187783c133da41aa45f0a9a8f0e` |

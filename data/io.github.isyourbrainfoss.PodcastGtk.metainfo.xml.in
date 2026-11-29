@@ -40,8 +40,22 @@
     <color type="primary" scheme_preference="light">#b7e4df</color>
     <color type="primary" scheme_preference="dark">#1f6f6a</color>
   </branding>
+  <screenshots>
+    <screenshot type="default">
+      <caption>New episodes and the player bar on a phone</caption>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/phone-360x720-new-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Now playing, with chapters</caption>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/phone-360x720-now-playing-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Listening queue on the desktop</caption>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/desktop-1280x800-queue-light.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
-    <release version="0.1.0" date="2026-11-29">
+    <release version="0.1.0" date="2026-11-30">
       <description>
         <p>First version: durable playback position, a persisted queue, and an adaptive library.</p>
       </description>

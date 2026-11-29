@@ -15,8 +15,7 @@
     "--socket=pulseaudio",
     "--device=dri",
     "--own-name=org.mpris.MediaPlayer2.PodcastGtk",
-    "--own-name=org.mpris.MediaPlayer2.PodcastGtk.*",
-    "--talk-name=org.freedesktop.portal.Desktop"
+    "--own-name=org.mpris.MediaPlayer2.PodcastGtk.*"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",

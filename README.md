@@ -26,7 +26,7 @@ Podcast GTK stores the current episode and a position for every episode, restore
 - Subscribe with an RSS or Atom URL, search Apple Podcasts, import OPML (including a GNOME Podcasts export) and export OPML. Feed refresh runs off the UI thread.
 - Playback through GStreamer `playbin`: play, pause, seek, skip back (default 10 seconds) and forward (default 30 seconds), speed from 0.5× to 2×, chapters when the feed or a local file has them, stream or download.
 - MPRIS as `org.mpris.MediaPlayer2.PodcastGtk` (and an instance name) so a lock screen or Bluetooth device can play, pause, seek and skip.
-- While audio is playing, the app inhibits idle and suspend (GTK and the desktop portal) and holds the process. Closing the window hides it and leaves the audio running. Pausing after the window is hidden quits. A sleep timer can pause after 15, 30, 45 or 60 minutes, or at the end of the episode.
+- While audio is playing, the app inhibits suspend only (GTK and the desktop portal), not idle, and holds the process. The screen can still blank and lock. Closing the window hides it and leaves the audio running. Pausing after the window is hidden quits. A sleep timer can pause after 15, 30, 45 or 60 minutes, or at the end of the episode.
 - Library files live in `$XDG_DATA_HOME/podcast-gtk/` unless `PODCAST_GTK_DATA_DIR` is set.
 
 This has not been tried on a phone.
