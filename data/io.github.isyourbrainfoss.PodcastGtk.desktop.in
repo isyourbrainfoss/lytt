@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Podcast GTK
+GenericName=Podcast Player
+Comment=Listen to podcasts, keep your place, and keep a queue
+Exec=podcast-gtk
+Icon=io.github.isyourbrainfoss.PodcastGtk
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;Network;GTK;GNOME;
+Keywords=podcast;rss;audio;queue;player;
+StartupNotify=true
+DBusActivatable=false
+X-Purism-FormFactor=Workstation;Mobile;
+X-GNOME-UsesNotifications=false

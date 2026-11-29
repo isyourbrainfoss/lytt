@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#1f6f6a"/>
+  <path d="M22 74c6-18 10-18 16 0s10 18 16 0 10-18 16 0 10 18 16 0 10-18 16 0" fill="none" stroke="#e7f6f4" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M50 42l32 22-32 22z" fill="#e7f6f4"/>
+</svg>

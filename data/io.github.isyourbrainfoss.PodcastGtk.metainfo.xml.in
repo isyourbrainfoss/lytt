@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<component type="desktop-application">
+  <id>io.github.isyourbrainfoss.PodcastGtk</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Podcast GTK</name>
+  <summary>Podcast player that remembers your place and keeps a queue</summary>
+  <developer id="io.github.isyourbrainfoss">
+    <name>Isyour Brainfoss</name>
+  </developer>
+  <description>
+    <p>
+      An adaptive GTK podcast player for phones running Phosh and for the desktop.
+      It remembers the episode and the playback position after the app is closed,
+      and it keeps a listening queue.
+    </p>
+    <ul>
+      <li>Continue, queue, new episodes, shows and downloads</li>
+      <li>Subscribe by RSS or Atom URL, search Apple Podcasts, import and export OPML</li>
+      <li>Play, pause, seek, skip back 10 seconds, skip forward 30 seconds, and change speed</li>
+      <li>Stream or download for offline listening</li>
+      <li>MPRIS so the lock screen and Bluetooth controls can drive playback</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.isyourbrainfoss.PodcastGtk.desktop</launchable>
+  <url type="homepage">https://github.com/isyourbrainfoss/podcast-gtk</url>
+  <url type="bugtracker">https://github.com/isyourbrainfoss/podcast-gtk/issues</url>
+  <url type="vcs-browser">https://github.com/isyourbrainfoss/podcast-gtk</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <branding>
+    <color type="primary" scheme_preference="light">#b7e4df</color>
+    <color type="primary" scheme_preference="dark">#1f6f6a</color>
+  </branding>
+  <releases>
+    <release version="0.1.0" date="2026-11-29">
+      <description>
+        <p>First version: durable playback position, a persisted queue, and an adaptive library.</p>
+      </description>
+    </release>
+  </releases>
+  <custom>
+    <value key="Purism::form_factor">mobile</value>
+  </custom>
+</component>
