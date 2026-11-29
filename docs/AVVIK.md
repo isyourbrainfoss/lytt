@@ -71,7 +71,7 @@ A kill between flushes must not drop the last committed position. WAL plus a ful
 |---|---|
 | `src/playback.rs` | `cd735022aa10dd10784ba1877a6413a2e14452a7896bb4d9b752b1c406fb6880` |
 | `src/store.rs` | `46f9e5b317d65587a753165aa632cd6061d3d1792e259883c4c1e73313129192` |
-| `src/window.rs` | `71505f39f72acd5889e10477374a8a660f809b468a9b3ffe146bb276acd63948` |
+| `src/window.rs` | `901d5a17f46971250e82f6513b328a28707028377c1b8abe73c19456b2c22ff7` |
 
 ### Off switch
 
@@ -87,9 +87,9 @@ Revert the commit that introduced `src/store.rs` and `src/playback.rs`. The data
 
 While audio is playing, three things stay up:
 
-- `gtk::Application::inhibit` with idle and suspend. A cookie of 0 means the window system refused; that cookie is never passed to `uninhibit`.
+- `gtk::Application::inhibit` with suspend only (not idle, so the screen can still blank and lock). A cookie of 0 means the window system refused; that cookie is never passed to `uninhibit`.
 - `Application::hold()`, stored as `gio::ApplicationHoldGuard`. Dropping the guard releases the hold. gio 0.21 has no `Application::release()`.
-- The XDG desktop portal `org.freedesktop.portal.Inhibit` with flags idle (8) and suspend (4), when a session bus exists. Portal errors are ignored. The request is closed when playback pauses.
+- The XDG desktop portal `org.freedesktop.portal.Inhibit` with flag suspend (4) only, when a session bus exists. Portal errors are ignored. The request is closed when playback pauses.
 
 The window's `hide-on-close` is true while playing, so closing the window hides it and the hold keeps the process, and the audio, alive. Pausing while the window is hidden quits. SIGINT and SIGTERM flush the position, drop the inhibit, and quit.
 
@@ -97,7 +97,7 @@ MPRIS owns `org.mpris.MediaPlayer2.PodcastGtk` and `org.mpris.MediaPlayer2.Podca
 
 ### Why
 
-On Phosh, locking the screen suspends idle and can stop an app that is not held and not inhibiting. The lock screen and Bluetooth controls need MPRIS. The portal inhibit is a second path for desktops where the GTK inhibit is not enough. This was not tested on the Fairphone.
+On Phosh, the device can suspend after the screen locks, which stops audio in an app that is not held and not inhibiting suspend. Idle is not inhibited on purpose: inhibiting idle would keep the phone screen on for a whole episode. The lock screen and Bluetooth controls need MPRIS. The portal inhibit is a second path for desktops where the GTK inhibit is not enough. This was not tested on the Fairphone.
 
 ### Files
 
@@ -111,9 +111,9 @@ On Phosh, locking the screen suspends idle and can stop an app that is not held 
 
 | File | sha256 |
 |---|---|
-| `src/inhibit.rs` | `10a78eb7e9b06e2dafe24a1ade29ccfc3a5b15e1378c19986b72cfc25cbce177` |
+| `src/inhibit.rs` | `ff8f4d4eecc6b52befd27ecd6f4d40bc8b829e5a905518d2ec11821ab3b02d98` |
 | `src/mpris.rs` | `1b632cb040cf60915cb273c12b5ccd6b4bd3591370f1a168d527e9463ec827b4` |
-| `src/window.rs` | `71505f39f72acd5889e10477374a8a660f809b468a9b3ffe146bb276acd63948` |
+| `src/window.rs` | `901d5a17f46971250e82f6513b328a28707028377c1b8abe73c19456b2c22ff7` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `0f19034db71f57bd0a115d46077248450b63c6cd0ccd3eacf7840ae59ae8a6d3` |
 
 ### Off switch
@@ -207,3 +207,27 @@ Do not push a `v*` tag. Without the tag, CI does not create a release and does n
 ### Rollback
 
 Revert the packaging commit. The `cargo run` binary does not need the manifest.
+
+## 2026-11-30 — Meson, Xvfb and extra GStreamer plugins not installed on desk
+
+### What
+
+`pacman -S meson ninja gst-plugins-base gst-plugins-good gst-libav xorg-server-xvfb weston` needed a sudo password on the desk PC and was not run. `cargo fmt`, `cargo test` and `cargo clippy` ran on desk. `meson setup` was not run anywhere. The screenshots in `screenshots/` were rendered on a separate Debian 13 machine (GTK 4.18, libadwaita 1.7) under Xvfb with `build-aux/screenshots.sh`.
+
+### Why
+
+Nothing was allowed to fight sudo. The CI workflow installs these packages on Ubuntu and runs the Meson and Flatpak builds there.
+
+### Files
+
+- `build-aux/screenshots.sh`
+- `screenshots/`
+- `.github/workflows/ci.yml`
+
+### Off switch
+
+None needed. Install the packages and run `meson setup _build && meson compile -C _build` to close the gap.
+
+### Rollback
+
+Nothing to roll back.
