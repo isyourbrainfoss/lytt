@@ -15,7 +15,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use zbus::zvariant::{OwnedObjectPath, Value};
 
-const PORTAL_FLAGS_SUSPEND_AND_IDLE: u32 = 4 | 8;
+/// Portal flag 4 is "suspend". Idle (8) is deliberately not requested: on a
+/// phone it would keep the screen from blanking and locking while playing.
+const PORTAL_FLAGS_SUSPEND: u32 = 4;
 
 pub struct Inhibit {
     app: adw::Application,
@@ -52,7 +54,7 @@ impl Inhibit {
         if self.gtk_cookie.get() == 0 {
             let cookie = self.app.inhibit(
                 None::<&gtk::Window>,
-                gtk::ApplicationInhibitFlags::IDLE | gtk::ApplicationInhibitFlags::SUSPEND,
+                gtk::ApplicationInhibitFlags::SUSPEND,
                 Some("Playing a podcast"),
             );
             self.gtk_cookie.set(cookie);
@@ -90,7 +92,7 @@ fn portal_inhibit() -> Option<PortalInhibit> {
     .ok()?;
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("reason", Value::from("Playing a podcast"));
-    options.insert("flags", Value::from(PORTAL_FLAGS_SUSPEND_AND_IDLE));
+    options.insert("flags", Value::from(PORTAL_FLAGS_SUSPEND));
     let handle: OwnedObjectPath = proxy.call("Inhibit", &("", options)).ok()?;
     Some(PortalInhibit { conn, handle })
 }
