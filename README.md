@@ -1,0 +1,87 @@
+# Podcast GTK
+
+> **Note**
+> This is very experimental. Assume nothing here is written, or necessarily read through or fully understood, by a human unless stated, and that includes this text. Use it at your own risk, but you're encouraged to reuse any parts you find useful. The human work here is mainly ideas, testing in reality, and persistence with a vision.
+
+Podcast GTK is a small GTK 4 / libadwaita podcast player. The command is `podcast-gtk`. The app id is `io.github.isyourbrainfoss.PodcastGtk`. It targets a Fairphone-sized Phosh window (about 360 px wide) and a normal desktop.
+
+It is written for GTK 4.12 and libadwaita 1.5 so a GNOME 51 Flatpak stays in range. It is a new program. It is not a fork of GNOME Podcasts. Feed parsing, the queue rules and the played threshold are original. GNOME Podcasts (GPL-3.0-or-later) was read for ideas only; no file and no substantial function was copied from it.
+
+## Why it exists
+
+On 2026-11-29 the podcast app on the lab phone had three gaps:
+
+1. It did not remember which episode was playing, or where in that episode playback was, after the app was closed.
+2. Episodes were only a chronological inbox.
+3. There was no usable listening queue.
+
+Podcast GTK stores the current episode and a position for every episode, restores that episode paused at the saved position on the next launch, and keeps a queue you can reorder.
+
+## What v0 does
+
+- Remembers the last episode and the position across close and kill. Positions are written every few seconds while audio is moving, and on pause, seek, skip, speed change, stop, end of stream, window close and shutdown. The database uses SQLite WAL with `synchronous=FULL`.
+- An episode becomes played at 95% of its duration or when 30 seconds are left, whichever comes first. Pressing play does not mark it played.
+- Queue: add, add next, move up, move down, remove. The queue is stored. When playback of a queue item reaches the end, the next item starts.
+- Views: Continue (started, not played), Queue, New (unplayed), Shows, Downloads. Under 600 px the sidebar collapses to one pane. The player bar stays at the bottom. Tap the title on the bar to open Now playing.
+- Subscribe with an RSS or Atom URL, search Apple Podcasts, import OPML (including a GNOME Podcasts export) and export OPML. Feed refresh runs off the UI thread.
+- Playback through GStreamer `playbin`: play, pause, seek, skip back (default 10 seconds) and forward (default 30 seconds), speed from 0.5× to 2×, chapters when the feed or a local file has them, stream or download.
+- MPRIS as `org.mpris.MediaPlayer2.PodcastGtk` (and an instance name) so a lock screen or Bluetooth device can play, pause, seek and skip.
+- While audio is playing, the app inhibits idle and suspend (GTK and the desktop portal) and holds the process. Closing the window hides it and leaves the audio running. Pausing after the window is hidden quits. A sleep timer can pause after 15, 30, 45 or 60 minutes, or at the end of the episode.
+- Library files live in `$XDG_DATA_HOME/podcast-gtk/` unless `PODCAST_GTK_DATA_DIR` is set.
+
+This has not been tried on a phone.
+
+## Build and run
+
+Dependencies: Rust 1.85 or newer, GTK 4.12, libadwaita 1.5, GStreamer (the `playbin` element, from gst-plugins-base), and a session bus if you want MPRIS.
+
+```sh
+cargo run
+```
+
+Release build and install with Meson, once `meson` and `ninja` are installed:
+
+```sh
+meson setup _build
+meson compile -C _build
+sudo meson install -C _build
+```
+
+Tests:
+
+```sh
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+Screenshots of the demo library (needs a display, or `xvfb-run`):
+
+```sh
+cargo build
+xvfb-run -a -s "-screen 0 1920x1200x24" build-aux/screenshots.sh
+```
+
+Pictures land in `screenshots/` as `phone-360x720-<view>-<scheme>.png` and `desktop-1280x800-<view>-<scheme>.png`.
+
+## Flatpak
+
+The manifest is `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` (GNOME 51, rust-stable 26.08, vendored Cargo sources, offline build).
+
+**Not published yet.** There is no release on the shared remote. When a `v*` tag has been built and imported, install from the isyourbrainfoss remote (this is not Flathub):
+
+```sh
+flatpak remote-add --user --if-not-exists isyourbrainfoss \
+  https://isyourbrainfoss.github.io/flatpak/isyourbrainfoss.flatpakrepo
+flatpak install --user isyourbrainfoss io.github.isyourbrainfoss.PodcastGtk
+```
+
+The remote site is https://isyourbrainfoss.github.io/flatpak/. A snippet for that repo's `apps.yml` is in `docs/apps.yml.snippet`.
+
+## Data
+
+`PODCAST_GTK_DATA_DIR` overrides the data directory. Otherwise the app uses `$XDG_DATA_HOME/podcast-gtk` or `~/.local/share/podcast-gtk`. The database is `podcast-gtk.db`. Downloads are under `downloads/` in that directory.
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`. App icons and metainfo are CC0-1.0.
