@@ -1,0 +1,41 @@
+[package]
+name = "podcast-gtk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "Adaptive GTK podcast player that remembers your place and keeps a queue"
+authors = ["Isyour Brainfoss"]
+
+[features]
+default = ["ui"]
+ui = [
+    "dep:gtk",
+    "dep:adw",
+    "dep:gst",
+    "dep:zbus",
+]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+quick-xml = "0.37"
+ureq = "2.12"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_12"], optional = true }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"], optional = true }
+gst = { package = "gstreamer", version = "0.24", optional = true }
+zbus = { version = "5", features = ["blocking"], optional = true }
+
+[[bin]]
+name = "podcast-gtk"
+path = "src/main.rs"
+required-features = ["ui"]
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true
+debug = 0

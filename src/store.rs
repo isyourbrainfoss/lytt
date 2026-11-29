@@ -1,0 +1,822 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! SQLite library. WAL with `synchronous=FULL` so a flushed position survives
+//! a kill. Each public method commits before it returns.
+
+use crate::model::{Chapter, Episode, NowPlaying, ParsedFeed, Show};
+use crate::playback::{self, Playhead, Transport};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+const EPISODE_SQL: &str = "\
+SELECT e.id, e.show_id, e.guid, e.title, e.description, e.audio_url, e.mime, \
+e.duration_ms, e.published, e.image_url, e.played, e.position_ms, e.local_path, \
+s.title, e.chapters_url \
+FROM episodes e JOIN shows s ON s.id = e.show_id";
+
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let path = data_dir.join(crate::paths::DB_FILE);
+        let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| e.to_string())?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+        migrate(&conn)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn journal_mode(&self) -> Result<String> {
+        let conn = self.lock();
+        conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    /// `PRAGMA synchronous`: 2 is FULL.
+    pub fn synchronous_level(&self) -> Result<i64> {
+        let conn = self.lock();
+        conn.query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn subscribe(&self, feed_url: &str, title: &str) -> Result<i64> {
+        let title = if title.is_empty() { feed_url } else { title };
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO shows (title, feed_url) VALUES (?1, ?2) \
+             ON CONFLICT(feed_url) DO UPDATE SET title = CASE \
+               WHEN shows.title = shows.feed_url THEN excluded.title ELSE shows.title END",
+            params![title, feed_url],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id FROM shows WHERE feed_url = ?1",
+            params![feed_url],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn unsubscribe(&self, show_id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM shows WHERE id = ?1", params![show_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn apply_feed(&self, show_id: i64, feed: &ParsedFeed) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if !feed.title.is_empty() {
+            tx.execute(
+                "UPDATE shows SET title = ?1, site_url = ?2, description = ?3, \
+                 image_url = ?4, author = ?5, last_refresh = ?6 WHERE id = ?7",
+                params![
+                    feed.title,
+                    feed.site_url,
+                    feed.description,
+                    feed.image_url,
+                    feed.author,
+                    unix_now(),
+                    show_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for episode in &feed.episodes {
+            let guid = if episode.guid.is_empty() {
+                if episode.audio_url.is_empty() {
+                    continue;
+                }
+                episode.audio_url.clone()
+            } else {
+                episode.guid.clone()
+            };
+            tx.execute(
+                "INSERT INTO episodes (show_id, guid, title, description, audio_url, mime, \
+                 duration_ms, published, image_url, chapters_url) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 ON CONFLICT(show_id, guid) DO UPDATE SET \
+                   title = excluded.title, \
+                   description = excluded.description, \
+                   audio_url = excluded.audio_url, \
+                   mime = excluded.mime, \
+                   duration_ms = COALESCE(excluded.duration_ms, episodes.duration_ms), \
+                   published = excluded.published, \
+                   image_url = excluded.image_url, \
+                   chapters_url = CASE WHEN excluded.chapters_url = '' THEN episodes.chapters_url \
+                                       ELSE excluded.chapters_url END",
+                params![
+                    show_id,
+                    guid,
+                    episode.title,
+                    episode.description,
+                    episode.audio_url,
+                    episode.mime,
+                    episode.duration_ms,
+                    episode.published,
+                    episode.image_url,
+                    episode.chapters_url,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            if !episode.chapters.is_empty() {
+                let id: i64 = tx
+                    .query_row(
+                        "SELECT id FROM episodes WHERE show_id = ?1 AND guid = ?2",
+                        params![show_id, guid],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                replace_chapters_tx(&tx, id, &episode.chapters)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn shows(&self) -> Result<Vec<Show>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, title, feed_url, site_url, description, image_url, author \
+                 FROM shows ORDER BY title COLLATE NOCASE",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Show {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    feed_url: row.get(2)?,
+                    site_url: row.get(3)?,
+                    description: row.get(4)?,
+                    image_url: row.get(5)?,
+                    author: row.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn episode(&self, id: i64) -> Result<Option<Episode>> {
+        let conn = self.lock();
+        conn.query_row(
+            &format!("{EPISODE_SQL} WHERE e.id = ?1"),
+            params![id],
+            map_episode,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn episodes_for_show(&self, show_id: i64) -> Result<Vec<Episode>> {
+        self.query_episodes(
+            &format!("{EPISODE_SQL} WHERE e.show_id = ?1 ORDER BY e.published DESC, e.id DESC"),
+            &[show_id],
+        )
+    }
+
+    /// Started and not yet played.
+    pub fn continue_list(&self) -> Result<Vec<Episode>> {
+        self.query_episodes(
+            &format!(
+                "{EPISODE_SQL} WHERE e.position_ms > 0 AND e.played = 0 \
+                 ORDER BY e.position_updated_at DESC, e.id DESC"
+            ),
+            &[],
+        )
+    }
+
+    /// Unplayed episodes that have not been started.
+    pub fn new_list(&self) -> Result<Vec<Episode>> {
+        self.query_episodes(
+            &format!(
+                "{EPISODE_SQL} WHERE e.played = 0 AND e.position_ms = 0 \
+                 ORDER BY e.published DESC, e.id DESC"
+            ),
+            &[],
+        )
+    }
+
+    pub fn downloads(&self) -> Result<Vec<Episode>> {
+        self.query_episodes(
+            &format!(
+                "{EPISODE_SQL} WHERE e.local_path IS NOT NULL AND e.local_path != '' \
+                 ORDER BY e.title COLLATE NOCASE"
+            ),
+            &[],
+        )
+    }
+
+    pub fn chapters(&self, episode_id: i64) -> Result<Vec<Chapter>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT start_ms, title, url FROM chapters WHERE episode_id = ?1 \
+                 ORDER BY start_ms, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![episode_id], |row| {
+                Ok(Chapter {
+                    start_ms: row.get(0)?,
+                    title: row.get(1)?,
+                    url: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn replace_chapters(&self, episode_id: i64, chapters: &[Chapter]) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        replace_chapters_tx(&tx, episode_id, chapters)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_local_path(&self, episode_id: i64, path: Option<&str>) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE episodes SET local_path = ?1 WHERE id = ?2",
+            params![path, episode_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_duration(&self, episode_id: i64, duration_ms: i64) -> Result<()> {
+        if duration_ms <= 0 {
+            return Ok(());
+        }
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE episodes SET duration_ms = ?1 WHERE id = ?2 AND \
+             (duration_ms IS NULL OR duration_ms = 0)",
+            params![duration_ms, episode_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn mark_played(&self, episode_id: i64, played: bool) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE episodes SET played = ?1 WHERE id = ?2",
+            params![i64::from(played), episode_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Write the playhead and the "what was I listening to" row.
+    /// Returns whether this sample crossed the played threshold.
+    pub fn record(
+        &self,
+        episode_id: i64,
+        action: Transport,
+        from_queue: bool,
+        speed: f64,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let (position_ms, duration_ms, played): (i64, Option<i64>, bool) = tx
+            .query_row(
+                "SELECT position_ms, duration_ms, played FROM episodes WHERE id = ?1",
+                params![episode_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let head = Playhead {
+            position_ms,
+            duration_ms,
+            played,
+            speed,
+        };
+        let next = playback::apply_transport(head, action);
+        let speed = playback::clamp_speed(speed);
+        tx.execute(
+            "UPDATE episodes SET position_ms = ?1, played = ?2, position_updated_at = ?3 \
+             WHERE id = ?4",
+            params![
+                next.position_ms,
+                i64::from(next.played),
+                unix_now(),
+                episode_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE playback_state SET episode_id = ?1, position_ms = ?2, speed = ?3, \
+             from_queue = ?4, updated_at = ?5 WHERE id = 1",
+            params![
+                episode_id,
+                next.position_ms,
+                speed,
+                i64::from(from_queue),
+                unix_now()
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(!played && next.played)
+    }
+
+    /// Write an absolute position without treating it as a play press.
+    pub fn save_position(
+        &self,
+        episode_id: i64,
+        position_ms: i64,
+        from_queue: bool,
+        speed: f64,
+    ) -> Result<bool> {
+        self.record(episode_id, Transport::Tick(position_ms), from_queue, speed)
+    }
+
+    pub fn now_playing(&self) -> Result<NowPlaying> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT episode_id, position_ms, speed, from_queue FROM playback_state WHERE id = 1",
+            [],
+            |row| {
+                Ok(NowPlaying {
+                    episode_id: row.get(0)?,
+                    position_ms: row.get(1)?,
+                    speed: row.get(2)?,
+                    from_queue: row.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn queue(&self) -> Result<Vec<Episode>> {
+        self.query_episodes(
+            &format!(
+                "{EPISODE_SQL} JOIN queue_items q ON q.episode_id = e.id \
+                 ORDER BY q.sort_index, q.episode_id"
+            ),
+            &[],
+        )
+    }
+
+    pub fn queue_ids(&self) -> Result<Vec<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT episode_id FROM queue_items ORDER BY sort_index, episode_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn queue_add(&self, episode_id: i64) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let next: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_index), -1) + 1 FROM queue_items",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO queue_items (episode_id, sort_index) VALUES (?1, ?2) \
+             ON CONFLICT(episode_id) DO NOTHING",
+            params![episode_id, next],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Insert `episode_id` immediately after `after`. `after = None` puts it
+    /// at the front (play this next when nothing current is queued).
+    pub fn queue_add_next(&self, episode_id: i64, after: Option<i64>) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM queue_items WHERE episode_id = ?1",
+            params![episode_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let after_sort: Option<i64> = match after {
+            Some(id) => tx
+                .query_row(
+                    "SELECT sort_index FROM queue_items WHERE episode_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let insert_at = if let Some(sort) = after_sort {
+            tx.execute(
+                "UPDATE queue_items SET sort_index = sort_index + 1 WHERE sort_index > ?1",
+                params![sort],
+            )
+            .map_err(|e| e.to_string())?;
+            sort + 1
+        } else {
+            tx.execute("UPDATE queue_items SET sort_index = sort_index + 1", [])
+                .map_err(|e| e.to_string())?;
+            0
+        };
+        tx.execute(
+            "INSERT INTO queue_items (episode_id, sort_index) VALUES (?1, ?2)",
+            params![episode_id, insert_at],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn queue_remove(&self, episode_id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM queue_items WHERE episode_id = ?1",
+            params![episode_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn queue_reorder(&self, ids: &[i64]) -> Result<()> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM queue_items", [])
+            .map_err(|e| e.to_string())?;
+        for (index, id) in ids.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO queue_items (episode_id, sort_index) VALUES (?1, ?2)",
+                params![id, index as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Mark `current` played, drop it from the queue, and return the following
+    /// item when this episode was started from the queue.
+    pub fn complete_and_next(
+        &self,
+        current: i64,
+        from_queue: bool,
+        sleep_at_end: bool,
+    ) -> Result<Option<i64>> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT episode_id FROM queue_items ORDER BY sort_index, episode_id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            for id in rows {
+                ids.push(id.map_err(|e| e.to_string())?);
+            }
+        }
+        let next = playback::next_after_eos(&ids, current, from_queue, sleep_at_end);
+        tx.execute(
+            "UPDATE episodes SET played = 1, position_updated_at = ?1 WHERE id = ?2",
+            params![unix_now(), current],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM queue_items WHERE episode_id = ?1",
+            params![current],
+        )
+        .map_err(|e| e.to_string())?;
+        // Keep the finished episode as now-playing when nothing follows, so a
+        // later launch still opens it. Advancing copies the next episode's
+        // own saved position.
+        if let Some(next_id) = next {
+            let position_ms: i64 = tx
+                .query_row(
+                    "SELECT position_ms FROM episodes WHERE id = ?1",
+                    params![next_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            tx.execute(
+                "UPDATE playback_state SET episode_id = ?1, position_ms = ?2, \
+                 from_queue = 1, updated_at = ?3 WHERE id = 1",
+                params![next_id, position_ms, unix_now()],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE playback_state SET episode_id = ?1, from_queue = 0, \
+                 updated_at = ?2 WHERE id = 1",
+                params![current, unix_now()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(next)
+    }
+
+    /// `(feed_url, title)` in title order, for OPML export.
+    pub fn feed_urls(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT feed_url, title FROM shows ORDER BY title COLLATE NOCASE")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn skip_back_ms(&self) -> i64 {
+        self.setting("skip_back_ms")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(playback::SKIP_BACK_DEFAULT_MS)
+    }
+
+    pub fn skip_forward_ms(&self) -> i64 {
+        self.setting("skip_forward_ms")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(playback::SKIP_FORWARD_DEFAULT_MS)
+    }
+
+    /// Demo library for screenshots. Not used on a normal launch.
+    pub fn seed_demo(&self) -> Result<()> {
+        if !self.shows()?.is_empty() {
+            return Ok(());
+        }
+        let show_a = self.subscribe("https://example.com/news.xml", "Morning News")?;
+        let show_b = self.subscribe("https://example.com/stories.xml", "Long Stories")?;
+        let feed_a = ParsedFeed {
+            title: "Morning News".into(),
+            description: "A short daily news show.".into(),
+            site_url: "https://example.com/news".into(),
+            image_url: String::new(),
+            author: "Ada".into(),
+            episodes: vec![
+                demo_episode("news-1", "City council notes", 0, 1_800_000, 1_700_000_000),
+                demo_episode("news-2", "Harbour weather", 0, 900_000, 1_700_100_000),
+                demo_episode("news-3", "Market open", 0, 600_000, 1_700_200_000),
+            ],
+        };
+        let mut started = demo_episode("story-1", "The long way home", 0, 2_400_000, 1_699_000_000);
+        started.chapters = vec![
+            Chapter {
+                start_ms: 0,
+                title: "Cold open".into(),
+                url: String::new(),
+            },
+            Chapter {
+                start_ms: 180_000,
+                title: "The road".into(),
+                url: String::new(),
+            },
+            Chapter {
+                start_ms: 900_000,
+                title: "Letters".into(),
+                url: String::new(),
+            },
+        ];
+        let feed_b = ParsedFeed {
+            title: "Long Stories".into(),
+            description: "One story, told slowly.".into(),
+            site_url: "https://example.com/stories".into(),
+            image_url: String::new(),
+            author: "Nils".into(),
+            episodes: vec![
+                started,
+                demo_episode("story-2", "Winter market", 0, 1_500_000, 1_698_000_000),
+            ],
+        };
+        self.apply_feed(show_a, &feed_a)?;
+        self.apply_feed(show_b, &feed_b)?;
+        let eps = self.episodes_for_show(show_b)?;
+        let story = eps.iter().find(|e| e.guid == "story-1").unwrap();
+        let winter = eps.iter().find(|e| e.guid == "story-2").unwrap();
+        let news = self.episodes_for_show(show_a)?;
+        self.save_position(story.id, 420_000, false, 1.0)?;
+        self.queue_add(story.id)?;
+        self.queue_add(winter.id)?;
+        if let Some(first) = news.first() {
+            self.queue_add(first.id)?;
+            let dest = crate::paths::downloads_dir().join(format!("{}.wav", first.id));
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&dest, b"RIFF");
+            self.set_local_path(first.id, Some(&dest.to_string_lossy()))?;
+        }
+        Ok(())
+    }
+
+    fn query_episodes(&self, sql: &str, args: &[i64]) -> Result<Vec<Episode>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), map_episode)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+fn demo_episode(
+    guid: &str,
+    title: &str,
+    position: i64,
+    duration: i64,
+    published: i64,
+) -> crate::model::ParsedEpisode {
+    let _ = position;
+    crate::model::ParsedEpisode {
+        guid: guid.into(),
+        title: title.into(),
+        description: format!("{title} — demo episode for screenshots."),
+        audio_url: format!("https://example.com/{guid}.mp3"),
+        mime: "audio/mpeg".into(),
+        duration_ms: Some(duration),
+        published,
+        image_url: String::new(),
+        chapters_url: String::new(),
+        chapters: Vec::new(),
+    }
+}
+
+fn map_episode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episode> {
+    let local: Option<String> = row.get(12)?;
+    Ok(Episode {
+        id: row.get(0)?,
+        show_id: row.get(1)?,
+        guid: row.get(2)?,
+        title: row.get(3)?,
+        description: row.get(4)?,
+        audio_url: row.get(5)?,
+        mime: row.get(6)?,
+        duration_ms: row.get(7)?,
+        published: row.get(8)?,
+        image_url: row.get(9)?,
+        played: row.get::<_, i64>(10)? != 0,
+        position_ms: row.get(11)?,
+        local_path: local.filter(|p| !p.is_empty()),
+        show_title: row.get(13)?,
+        chapters_url: row.get(14)?,
+    })
+}
+
+fn replace_chapters_tx(
+    tx: &rusqlite::Transaction<'_>,
+    episode_id: i64,
+    chapters: &[Chapter],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM chapters WHERE episode_id = ?1",
+        params![episode_id],
+    )
+    .map_err(|e| e.to_string())?;
+    for chapter in chapters {
+        tx.execute(
+            "INSERT INTO chapters (episode_id, start_ms, title, url) VALUES (?1, ?2, ?3, ?4)",
+            params![episode_id, chapter.start_ms, chapter.title, chapter.url],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS shows (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            feed_url TEXT NOT NULL UNIQUE,
+            site_url TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            image_url TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            last_refresh INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS episodes (
+            id INTEGER PRIMARY KEY,
+            show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+            guid TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            audio_url TEXT NOT NULL DEFAULT '',
+            mime TEXT NOT NULL DEFAULT '',
+            duration_ms INTEGER,
+            published INTEGER NOT NULL DEFAULT 0,
+            image_url TEXT NOT NULL DEFAULT '',
+            played INTEGER NOT NULL DEFAULT 0,
+            position_ms INTEGER NOT NULL DEFAULT 0,
+            position_updated_at INTEGER NOT NULL DEFAULT 0,
+            local_path TEXT,
+            chapters_url TEXT NOT NULL DEFAULT '',
+            UNIQUE(show_id, guid)
+        );
+        CREATE TABLE IF NOT EXISTS chapters (
+            id INTEGER PRIMARY KEY,
+            episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+            start_ms INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS queue_items (
+            episode_id INTEGER PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
+            sort_index INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playback_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            episode_id INTEGER REFERENCES episodes(id) ON DELETE SET NULL,
+            position_ms INTEGER NOT NULL DEFAULT 0,
+            speed REAL NOT NULL DEFAULT 1.0,
+            from_queue INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO playback_state (id) VALUES (1);
+        ",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

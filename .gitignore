@@ -1,0 +1,9 @@
+/target/
+/_build/
+/.flatpak-builder/
+/flatpak-build/
+/flatpak-repo/
+/*.flatpak
+/tools/
+__pycache__/
+.pytest_cache/

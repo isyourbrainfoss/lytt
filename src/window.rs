@@ -1,0 +1,2197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Adaptive shell: sidebar of views on a wide window, one pane under 600 px,
+//! and a player bar that opens the now-playing page.
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+use podcast_gtk::chapters;
+use podcast_gtk::inhibit::Inhibit;
+use podcast_gtk::model::{self, Episode, ItunesHit, Show};
+use podcast_gtk::mpris::{self, Cmd};
+use podcast_gtk::net;
+use podcast_gtk::opml;
+use podcast_gtk::playback::{self, Transport};
+use podcast_gtk::player::{Event, Player, SinkPref};
+use podcast_gtk::store::Store;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const VIEWS: &[(&str, &str, &str, &str)] = &[
+    (
+        "continue",
+        "Continue",
+        "media-seek-forward-symbolic",
+        "Episodes you have started show up here.",
+    ),
+    (
+        "queue",
+        "Queue",
+        "view-list-symbolic",
+        "Add episodes to listen to them in order.",
+    ),
+    (
+        "new",
+        "New",
+        "emblem-new-symbolic",
+        "Unplayed episodes show up here.",
+    ),
+    (
+        "shows",
+        "Shows",
+        "audio-x-generic-symbolic",
+        "Subscribe to a show to see it here.",
+    ),
+    (
+        "downloads",
+        "Downloads",
+        "folder-download-symbolic",
+        "Downloaded episodes are kept for offline listening.",
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Library,
+    Queue,
+    Downloads,
+}
+
+enum Work {
+    Reload,
+    Toast(String),
+    Search(Vec<ItunesHit>),
+    Chapters(i64),
+}
+
+struct PlayState {
+    episode: Option<Episode>,
+    from_queue: bool,
+    speed: f64,
+    sleep_at_end: bool,
+    sleep_until: Option<Instant>,
+    last_flush: Instant,
+    scrub_until: Instant,
+    shown_position: i64,
+}
+
+pub struct Window {
+    app: adw::Application,
+    win: adw::ApplicationWindow,
+    toast: adw::ToastOverlay,
+    split: adw::NavigationSplitView,
+    nav: adw::NavigationView,
+    stack: gtk::Stack,
+    content_title: gtk::Label,
+    sidebar: gtk::ListBox,
+    continue_list: gtk::ListBox,
+    queue_list: gtk::ListBox,
+    new_list: gtk::ListBox,
+    shows_list: gtk::ListBox,
+    downloads_list: gtk::ListBox,
+    bar_title: gtk::Label,
+    bar_sub: gtk::Label,
+    bar_play: gtk::Button,
+    bar_back: gtk::Button,
+    bar_fwd: gtk::Button,
+    bar_pos: gtk::Label,
+    np_page: adw::NavigationPage,
+    np_title: gtk::Label,
+    np_show: gtk::Label,
+    np_scale: gtk::Scale,
+    np_pos: gtk::Label,
+    np_dur: gtk::Label,
+    np_play: gtk::Button,
+    np_back: gtk::Button,
+    np_fwd: gtk::Button,
+    np_speed: gtk::Button,
+    np_sleep: gtk::Button,
+    np_chapters: gtk::ListBox,
+    search_results: gtk::ListBox,
+    subscribe_dialog: adw::Dialog,
+    store: Store,
+    player: Player,
+    mpris: RefCell<Option<mpris::Mpris>>,
+    mpris_rx: RefCell<Receiver<Cmd>>,
+    work_rx: RefCell<Receiver<Work>>,
+    work_tx: Sender<Work>,
+    play: RefCell<PlayState>,
+    hits: RefCell<Vec<ItunesHit>>,
+    inhibit: Inhibit,
+    capture: Cell<bool>,
+    me: RefCell<Weak<Window>>,
+}
+
+impl Window {
+    pub fn new(app: &adw::Application, store: Store) -> Rc<Self> {
+        let capture = std::env::var_os("PODCAST_GTK_CAPTURE").is_some();
+        let (width, height) = parse_size(960, 640);
+        apply_scheme();
+        let player = match Player::new(if capture {
+            SinkPref::Fake
+        } else {
+            SinkPref::Auto
+        }) {
+            Ok(player) => player,
+            Err(err) => {
+                eprintln!("podcast-gtk: audio: {err}");
+                Player::new(SinkPref::Fake).expect("fakesink player")
+            }
+        };
+        let (work_tx, work_rx) = mpsc::channel();
+        let (mpris_tx, mpris_rx) = mpsc::channel();
+        let mpris = if capture {
+            None
+        } else {
+            match mpris::Mpris::start(mpris_tx) {
+                Ok(mpris) => Some(mpris),
+                Err(err) => {
+                    eprintln!("podcast-gtk: MPRIS unavailable: {err}");
+                    None
+                }
+            }
+        };
+
+        let toast = adw::ToastOverlay::new();
+        let split = adw::NavigationSplitView::new();
+        split.set_min_sidebar_width(220.0);
+        split.set_max_sidebar_width(280.0);
+        let sidebar = gtk::ListBox::new();
+        sidebar.add_css_class("navigation-sidebar");
+        sidebar.set_selection_mode(gtk::SelectionMode::Single);
+        for (name, title, icon, _) in VIEWS {
+            sidebar.append(&side_row(name, title, icon));
+        }
+        let side_header = adw::HeaderBar::new();
+        side_header.set_title_widget(Some(&gtk::Label::new(Some("Podcast GTK"))));
+        let side_toolbar = adw::ToolbarView::new();
+        side_toolbar.add_top_bar(&side_header);
+        side_toolbar.set_content(Some(&sidebar));
+        let side_page = adw::NavigationPage::new(&side_toolbar, "Podcast GTK");
+        split.set_sidebar(Some(&side_page));
+
+        let content_title = gtk::Label::new(Some("Continue"));
+        let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&content_title));
+        let menu = app_menu();
+        let menu_btn = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("Menu")
+            .build();
+        header.pack_end(&menu_btn);
+        let refresh_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh_btn.set_tooltip_text(Some("Refresh feeds"));
+        header.pack_start(&refresh_btn);
+        let add_btn = gtk::Button::from_icon_name("list-add-symbolic");
+        add_btn.set_tooltip_text(Some("Subscribe"));
+        header.pack_start(&add_btn);
+
+        let stack = gtk::Stack::new();
+        let continue_list = episode_list();
+        let queue_list = episode_list();
+        let new_list = episode_list();
+        let shows_list = episode_list();
+        let downloads_list = episode_list();
+        stack.add_named(&view_pane(&continue_list, VIEWS[0].3), Some("continue"));
+        stack.add_named(&view_pane(&queue_list, VIEWS[1].3), Some("queue"));
+        stack.add_named(&view_pane(&new_list, VIEWS[2].3), Some("new"));
+        stack.add_named(&view_pane(&shows_list, VIEWS[3].3), Some("shows"));
+        stack.add_named(&view_pane(&downloads_list, VIEWS[4].3), Some("downloads"));
+        stack.set_visible_child_name("continue");
+
+        let content_toolbar = adw::ToolbarView::new();
+        content_toolbar.add_top_bar(&header);
+        content_toolbar.set_content(Some(&stack));
+        let root_page = adw::NavigationPage::builder()
+            .title("Continue")
+            .tag("library")
+            .child(&content_toolbar)
+            .build();
+        let nav = adw::NavigationView::new();
+        nav.add(&root_page);
+
+        let content_page = adw::NavigationPage::new(&nav, "Library");
+        split.set_content(Some(&content_page));
+
+        let (np_page, np) = now_playing_page();
+        let bar = player_bar();
+        let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        shell.append(&split);
+        split.set_vexpand(true);
+        shell.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        shell.append(&bar.row);
+        toast.set_child(Some(&shell));
+
+        let win = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Podcast GTK")
+            .default_width(width)
+            .default_height(height)
+            .content(&toast)
+            .build();
+        let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            600.0,
+            adw::LengthUnit::Px,
+        ));
+        let collapsed = true.to_value();
+        breakpoint.add_setter(&split, "collapsed", Some(&collapsed));
+        win.add_breakpoint(breakpoint);
+
+        let subscribe_dialog = subscribe_dialog();
+        let search_results = gtk::ListBox::new();
+        search_results.add_css_class("boxed-list");
+        search_results.set_selection_mode(gtk::SelectionMode::None);
+        if let Some(slot) = subscribe_dialog
+            .child()
+            .and_then(|w| find_named(&w, "search-results"))
+        {
+            if let Some(parent) = slot.parent() {
+                let scroll = gtk::ScrolledWindow::new();
+                scroll.set_vexpand(true);
+                scroll.set_min_content_height(160);
+                scroll.set_child(Some(&search_results));
+                replace_child(&parent, &slot, &scroll);
+            }
+        }
+
+        let this = Rc::new(Self {
+            app: app.clone(),
+            win,
+            toast,
+            split,
+            nav,
+            stack,
+            content_title,
+            sidebar,
+            continue_list,
+            queue_list,
+            new_list,
+            shows_list,
+            downloads_list,
+            bar_title: bar.title,
+            bar_sub: bar.subtitle,
+            bar_play: bar.play,
+            bar_back: bar.back,
+            bar_fwd: bar.forward,
+            bar_pos: bar.position,
+            np_page,
+            np_title: np.title,
+            np_show: np.show,
+            np_scale: np.scale,
+            np_pos: np.position,
+            np_dur: np.duration,
+            np_play: np.play,
+            np_back: np.back,
+            np_fwd: np.forward,
+            np_speed: np.speed,
+            np_sleep: np.sleep,
+            np_chapters: np.chapters,
+            search_results,
+            subscribe_dialog,
+            store,
+            player,
+            mpris: RefCell::new(mpris),
+            mpris_rx: RefCell::new(mpris_rx),
+            work_rx: RefCell::new(work_rx),
+            work_tx,
+            play: RefCell::new(PlayState {
+                episode: None,
+                from_queue: false,
+                speed: 1.0,
+                sleep_at_end: false,
+                sleep_until: None,
+                last_flush: Instant::now(),
+                scrub_until: Instant::now(),
+                shown_position: 0,
+            }),
+            hits: RefCell::new(Vec::new()),
+            inhibit: Inhibit::new(app),
+            capture: Cell::new(capture),
+            me: RefCell::new(Weak::new()),
+        });
+        *this.me.borrow_mut() = Rc::downgrade(&this);
+        this.wire(refresh_btn, add_btn);
+        this.reload_lists();
+        this.refresh_skip_labels();
+        if capture {
+            let _ = this.store.seed_demo();
+            this.reload_lists();
+            this.show_saved_episode(false);
+            this.schedule_capture(width, height);
+        } else {
+            this.show_saved_episode(true);
+            this.install_signals();
+        }
+        this.win.present();
+        let tick = this.clone();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            tick.on_tick();
+            glib::ControlFlow::Continue
+        });
+        this
+    }
+
+    fn rc(&self) -> Rc<Self> {
+        self.me.borrow().upgrade().expect("window")
+    }
+
+    pub fn flush_position(&self) {
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let position = self.current_position();
+        let from_queue = self.play.borrow().from_queue;
+        let speed = self.play.borrow().speed;
+        let _ = self
+            .store
+            .save_position(episode.id, position, from_queue, speed);
+        self.play.borrow_mut().shown_position = position;
+        self.play.borrow_mut().last_flush = Instant::now();
+    }
+
+    fn wire(&self, refresh_btn: gtk::Button, add_btn: gtk::Button) {
+        let this = self.rc();
+        self.sidebar.connect_row_selected(move |_, row| {
+            if let Some(row) = row {
+                this.show_view(&row.widget_name());
+            }
+        });
+        self.sidebar
+            .select_row(self.sidebar.row_at_index(0).as_ref());
+
+        let this = self.rc();
+        refresh_btn.connect_clicked(move |_| this.refresh_all());
+        let this = self.rc();
+        add_btn.connect_clicked(move |_| this.subscribe_dialog.present(Some(&this.win)));
+
+        self.bind_list(&self.continue_list, RowKind::Library);
+        self.bind_list(&self.queue_list, RowKind::Queue);
+        self.bind_list(&self.new_list, RowKind::Library);
+        self.bind_list(&self.downloads_list, RowKind::Downloads);
+        let this = self.rc();
+        self.shows_list.connect_row_activated(move |_, row| {
+            if let Some(id) = row
+                .widget_name()
+                .strip_prefix('s')
+                .and_then(|s| s.parse().ok())
+            {
+                this.open_show(id);
+            }
+        });
+
+        let this = self.rc();
+        self.bar_play.connect_clicked(move |_| this.toggle_play());
+        let this = self.rc();
+        self.np_play.connect_clicked(move |_| this.toggle_play());
+        let this = self.rc();
+        self.bar_back
+            .connect_clicked(move |_| this.skip(-this.store.skip_back_ms()));
+        let this = self.rc();
+        self.bar_fwd
+            .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
+        let this = self.rc();
+        self.np_back
+            .connect_clicked(move |_| this.skip(-this.store.skip_back_ms()));
+        let this = self.rc();
+        self.np_fwd
+            .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
+
+        let this = self.rc();
+        let title_btn = self
+            .bar_title
+            .parent()
+            .and_then(|w| w.parent())
+            .and_downcast::<gtk::Button>();
+        if let Some(title_btn) = title_btn {
+            title_btn.connect_clicked(move |_| this.open_now_playing());
+        }
+
+        let this = self.rc();
+        self.np_scale.connect_change_value(move |_, _, value| {
+            this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
+            this.seek_to(value as i64);
+            glib::Propagation::Proceed
+        });
+
+        let this = self.rc();
+        self.np_speed
+            .connect_clicked(move |btn| this.speed_menu(btn));
+        let this = self.rc();
+        self.np_sleep
+            .connect_clicked(move |btn| this.sleep_menu(btn));
+
+        let this = self.rc();
+        self.search_results.connect_row_activated(move |_, row| {
+            let index = row.index() as usize;
+            if let Some(hit) = this.hits.borrow().get(index).cloned() {
+                this.subscribe_feed(&hit.feed_url, &hit.name);
+            }
+        });
+
+        self.add_actions();
+        let this = self.rc();
+        self.win.connect_close_request(move |win| {
+            this.flush_position();
+            if this.player.is_playing() {
+                win.set_hide_on_close(true);
+            } else {
+                this.inhibit.set_playing(false);
+                win.set_hide_on_close(false);
+            }
+            glib::Propagation::Proceed
+        });
+
+        let key = gtk::EventControllerKey::new();
+        let this = self.rc();
+        key.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::space {
+                this.toggle_play();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.win.add_controller(key);
+        self.wire_subscribe();
+    }
+
+    fn add_actions(&self) {
+        self.action("preferences", |this| this.preferences());
+        self.action("import-opml", |this| this.import_opml());
+        self.action("export-opml", |this| this.export_opml());
+        self.action("shortcuts", |this| this.shortcuts());
+        self.action("about", |this| this.about());
+        self.action("refresh", |this| this.refresh_all());
+        self.action("subscribe", |this| {
+            this.subscribe_dialog.present(Some(&this.win));
+        });
+        let this = self.rc();
+        let quit = gio::SimpleAction::new("quit", None);
+        quit.connect_activate(move |_, _| {
+            this.flush_position();
+            this.inhibit.set_playing(false);
+            this.app.quit();
+        });
+        self.win.add_action(&quit);
+        self.app.set_accels_for_action("win.quit", &["<Control>q"]);
+        self.app
+            .set_accels_for_action("win.preferences", &["<Control>comma"]);
+        self.app
+            .set_accels_for_action("win.refresh", &["<Control>r"]);
+    }
+
+    fn action(&self, name: &str, f: impl Fn(&Rc<Self>) + 'static) {
+        let this = self.rc();
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(move |_, _| f(&this));
+        self.win.add_action(&action);
+    }
+
+    fn install_signals(&self) {
+        for signal in [libc_sigint(), libc_sigterm()] {
+            let weak = Rc::downgrade(&self.rc());
+            glib::unix_signal_add_local(signal, move || {
+                if let Some(window) = weak.upgrade() {
+                    window.flush_position();
+                    window.inhibit.set_playing(false);
+                    window.app.quit();
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    }
+
+    fn show_view(&self, name: &str) {
+        if self.stack.visible_child_name().as_deref() != Some(name) {
+            self.stack.set_visible_child_name(name);
+        }
+        if let Some((_, title, _, _)) = VIEWS.iter().find(|view| view.0 == name) {
+            self.content_title.set_text(title);
+        }
+        self.split.set_show_content(true);
+    }
+
+    fn bind_list(&self, list: &gtk::ListBox, kind: RowKind) {
+        let this = self.rc();
+        list.connect_row_activated(move |_, row| {
+            if let Ok(id) = row.widget_name().parse::<i64>() {
+                this.play_id(id, kind == RowKind::Queue, true);
+            }
+        });
+    }
+
+    fn reload_lists(&self) {
+        self.fill_episode_list(
+            &self.continue_list,
+            &self.store.continue_list().unwrap_or_default(),
+            RowKind::Library,
+        );
+        self.fill_episode_list(
+            &self.queue_list,
+            &self.store.queue().unwrap_or_default(),
+            RowKind::Queue,
+        );
+        self.fill_episode_list(
+            &self.new_list,
+            &self.store.new_list().unwrap_or_default(),
+            RowKind::Library,
+        );
+        self.fill_episode_list(
+            &self.downloads_list,
+            &self.store.downloads().unwrap_or_default(),
+            RowKind::Downloads,
+        );
+        self.fill_shows();
+    }
+
+    fn fill_episode_list(&self, list: &gtk::ListBox, episodes: &[Episode], kind: RowKind) {
+        clear(list);
+        for episode in episodes {
+            list.append(&self.episode_row(episode, kind));
+        }
+        set_empty(list, episodes.is_empty());
+    }
+
+    fn fill_shows(&self) {
+        let shows = self.store.shows().unwrap_or_default();
+        clear(&self.shows_list);
+        for show in &shows {
+            self.shows_list.append(&show_row(show));
+        }
+        set_empty(&self.shows_list, shows.is_empty());
+    }
+
+    fn episode_row(&self, episode: &Episode, kind: RowKind) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::new();
+        row.set_widget_name(&episode.id.to_string());
+        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        outer.set_margin_top(6);
+        outer.set_margin_bottom(6);
+        outer.set_margin_start(12);
+        outer.set_margin_end(6);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        let title = gtk::Label::new(Some(&episode.title));
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_halign(gtk::Align::Start);
+        title.set_xalign(0.0);
+        let subtitle = gtk::Label::new(Some(&episode_subtitle(episode)));
+        subtitle.add_css_class("dim-label");
+        subtitle.add_css_class("caption");
+        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        subtitle.set_halign(gtk::Align::Start);
+        text.append(&title);
+        text.append(&subtitle);
+        outer.append(&text);
+        let id = episode.id;
+        let play = icon_button("media-playback-start-symbolic", "Play");
+        let this = self.rc();
+        let from_queue = kind == RowKind::Queue;
+        play.connect_clicked(move |_| this.play_id(id, from_queue, true));
+        outer.append(&play);
+        match kind {
+            RowKind::Queue => {
+                let up = icon_button("go-up-symbolic", "Move earlier");
+                let down = icon_button("go-down-symbolic", "Move later");
+                let remove = icon_button("list-remove-symbolic", "Remove from queue");
+                let this = self.rc();
+                up.connect_clicked(move |_| this.move_queue(id, -1));
+                let this = self.rc();
+                down.connect_clicked(move |_| this.move_queue(id, 1));
+                let this = self.rc();
+                remove.connect_clicked(move |_| {
+                    let _ = this.store.queue_remove(id);
+                    this.reload_lists();
+                });
+                outer.append(&up);
+                outer.append(&down);
+                outer.append(&remove);
+            }
+            RowKind::Downloads => {
+                let remove = icon_button("user-trash-symbolic", "Remove download");
+                let this = self.rc();
+                remove.connect_clicked(move |_| this.remove_download(id));
+                outer.append(&remove);
+            }
+            RowKind::Library => {
+                let add = icon_button("list-add-symbolic", "Add to queue");
+                let next = icon_button("go-next-symbolic", "Play next");
+                let download = icon_button("folder-download-symbolic", "Download");
+                let this = self.rc();
+                add.connect_clicked(move |_| this.queue_add(id, false));
+                let this = self.rc();
+                next.connect_clicked(move |_| this.queue_add(id, true));
+                let this = self.rc();
+                download.connect_clicked(move |_| this.download(id));
+                outer.append(&add);
+                outer.append(&next);
+                if episode.local_path.is_none() {
+                    outer.append(&download);
+                }
+            }
+        }
+        row.set_child(Some(&outer));
+        row.set_tooltip_text(Some(&model::plain_text(&episode.description)));
+        row
+    }
+
+    fn play_id(&self, id: i64, from_queue: bool, autoplay: bool) {
+        let Ok(Some(episode)) = self.store.episode(id) else {
+            return;
+        };
+        self.load_episode(episode, from_queue, autoplay);
+    }
+
+    fn load_episode(&self, episode: Episode, from_queue: bool, autoplay: bool) {
+        let speed = self.play.borrow().speed;
+        {
+            let mut play = self.play.borrow_mut();
+            play.episode = Some(episode.clone());
+            play.from_queue = from_queue;
+            play.shown_position = episode.position_ms;
+            play.last_flush = Instant::now();
+        }
+        let _ = self
+            .store
+            .record(episode.id, Transport::Play, from_queue, speed);
+        let uri = model::media_uri(&episode);
+        let skip_stream = self.capture.get() && uri.starts_with("http");
+        if !skip_stream {
+            if let Err(err) = self.player.open(&uri) {
+                self.toast(&err);
+            } else {
+                self.player.set_rate(speed);
+                if episode.position_ms > 0 {
+                    self.player.queue_seek(episode.position_ms);
+                }
+            }
+        }
+        self.attach_local_chapters(&episode);
+        if !episode.chapters_url.is_empty() && !self.capture.get() {
+            self.fetch_remote_chapters(episode.id, episode.chapters_url.clone());
+        }
+        if autoplay && !skip_stream && self.player.has_media() {
+            self.player.play();
+        }
+        self.sync_inhibit();
+        self.refresh_chrome();
+        self.publish_mpris(false);
+        self.reload_lists();
+    }
+
+    fn show_saved_episode(&self, open_player: bool) {
+        let Ok(now) = self.store.now_playing() else {
+            return;
+        };
+        let Some(id) = now.episode_id else {
+            return;
+        };
+        let Ok(Some(episode)) = self.store.episode(id) else {
+            return;
+        };
+        self.play.borrow_mut().speed = playback::clamp_speed(now.speed);
+        if open_player {
+            // Restored paused. record(Play) only stores which episode is current.
+            let speed = self.play.borrow().speed;
+            self.load_episode(episode, now.from_queue, false);
+            self.player.set_rate(speed);
+            self.player.pause();
+            self.sync_inhibit();
+        } else {
+            self.play.borrow_mut().episode = Some(episode.clone());
+            self.play.borrow_mut().from_queue = now.from_queue;
+            self.play.borrow_mut().shown_position = episode.position_ms;
+            self.refresh_chrome();
+            self.fill_chapters();
+        }
+    }
+
+    fn toggle_play(&self) {
+        if self.play.borrow().episode.is_none() {
+            self.toast("Choose an episode first");
+            return;
+        }
+        if self.player.is_playing() {
+            self.user_pause();
+        } else if self.player.has_media() {
+            self.player.play();
+            if let Some(episode) = self.play.borrow().episode.clone() {
+                let from_queue = self.play.borrow().from_queue;
+                let speed = self.play.borrow().speed;
+                let _ = self
+                    .store
+                    .record(episode.id, Transport::Play, from_queue, speed);
+            }
+            self.sync_inhibit();
+            self.refresh_chrome();
+            self.publish_mpris(false);
+        } else if let Some(episode) = self.play.borrow().episode.clone() {
+            let from_queue = self.play.borrow().from_queue;
+            self.load_episode(episode, from_queue, true);
+        }
+    }
+
+    fn user_pause(&self) {
+        self.player.pause();
+        self.flush_position();
+        self.sync_inhibit();
+        self.refresh_chrome();
+        self.publish_mpris(false);
+        if !self.win.is_visible() {
+            self.app.quit();
+        }
+    }
+
+    fn user_stop(&self) {
+        self.player.pause();
+        self.seek_to(0);
+        self.sync_inhibit();
+    }
+
+    fn seek_to(&self, ms: i64) {
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let ms = ms.max(0);
+        if self.player.has_media() {
+            self.player.seek_ms(ms);
+        }
+        self.play.borrow_mut().shown_position = ms;
+        let from_queue = self.play.borrow().from_queue;
+        let speed = self.play.borrow().speed;
+        let _ = self.store.save_position(episode.id, ms, from_queue, speed);
+        self.play.borrow_mut().last_flush = Instant::now();
+        self.refresh_chrome();
+        self.publish_mpris(true);
+    }
+
+    fn skip(&self, delta_ms: i64) {
+        self.seek_to(self.current_position().saturating_add(delta_ms));
+    }
+
+    fn set_speed(&self, speed: f64) {
+        let speed = playback::clamp_speed(speed);
+        self.play.borrow_mut().speed = speed;
+        self.player.set_rate(speed);
+        self.np_speed.set_label(&speed_label(speed));
+        self.flush_position();
+        self.refresh_chrome();
+        self.publish_mpris(false);
+    }
+
+    fn current_position(&self) -> i64 {
+        if self.player.has_media() && !self.capture.get() {
+            self.player.position_ms()
+        } else {
+            self.play.borrow().shown_position
+        }
+    }
+
+    fn sync_inhibit(&self) {
+        let playing = self.player.is_playing();
+        self.inhibit.set_playing(playing);
+        self.win.set_hide_on_close(playing);
+    }
+
+    fn on_tick(&self) {
+        self.drain_work();
+        self.drain_mpris();
+        if self.capture.get() {
+            return;
+        }
+        let events = self.player.poll();
+        for event in events {
+            match event {
+                Event::Eos => self.on_eos(),
+                Event::Error(err) => self.toast(&err),
+                Event::Duration(ms) => self.note_duration(ms),
+            }
+        }
+        if self.player.is_playing() {
+            let position = self.player.position_ms();
+            self.play.borrow_mut().shown_position = position;
+            if let Some(duration) = self.player.duration_ms() {
+                self.note_duration(duration);
+            }
+            if self.play.borrow().last_flush.elapsed() >= playback::POSITION_FLUSH_EVERY {
+                self.flush_position();
+            }
+            let until = self.play.borrow().sleep_until;
+            if let Some(until) = until {
+                if Instant::now() >= until {
+                    self.play.borrow_mut().sleep_until = None;
+                    self.np_sleep.set_label("Sleep");
+                    self.toast("Sleep timer");
+                    self.user_pause();
+                    return;
+                }
+            }
+        }
+        self.refresh_chrome();
+        self.publish_mpris(false);
+    }
+
+    fn note_duration(&self, ms: i64) {
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let _ = self.store.set_duration(episode.id, ms);
+        if let Some(current) = self.play.borrow_mut().episode.as_mut() {
+            if current.duration_ms.is_none() || current.duration_ms == Some(0) {
+                current.duration_ms = Some(ms);
+            }
+        }
+    }
+
+    fn on_eos(&self) {
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let from_queue = self.play.borrow().from_queue;
+        let speed = self.play.borrow().speed;
+        let sleep_at_end = self.play.borrow().sleep_at_end;
+        let _ = self
+            .store
+            .record(episode.id, Transport::End, from_queue, speed);
+        self.player.pause();
+        self.play.borrow_mut().sleep_at_end = false;
+        self.np_sleep.set_label("Sleep");
+        let next = self
+            .store
+            .complete_and_next(episode.id, from_queue, sleep_at_end)
+            .ok()
+            .flatten();
+        if let Some(id) = next {
+            if let Ok(Some(episode)) = self.store.episode(id) {
+                self.load_episode(episode, true, true);
+                return;
+            }
+        }
+        self.sync_inhibit();
+        self.refresh_chrome();
+        self.publish_mpris(false);
+        self.reload_lists();
+        if !self.win.is_visible() {
+            self.app.quit();
+        }
+    }
+
+    fn queue_add(&self, id: i64, play_next: bool) {
+        let result = if play_next {
+            let after = self.play.borrow().episode.as_ref().map(|e| e.id);
+            self.store.queue_add_next(id, after)
+        } else {
+            self.store.queue_add(id)
+        };
+        match result {
+            Ok(()) => self.toast(if play_next {
+                "Will play next"
+            } else {
+                "Added to queue"
+            }),
+            Err(err) => self.toast(&err),
+        }
+        self.reload_lists();
+    }
+
+    fn move_queue(&self, id: i64, dir: i32) {
+        let Ok(mut ids) = self.store.queue_ids() else {
+            return;
+        };
+        let Some(index) = ids.iter().position(|item| *item == id) else {
+            return;
+        };
+        let target = index as i32 + dir;
+        if target < 0 || target >= ids.len() as i32 {
+            return;
+        }
+        ids.swap(index, target as usize);
+        let _ = self.store.queue_reorder(&ids);
+        self.reload_lists();
+    }
+
+    fn download(&self, id: i64) {
+        let Ok(Some(episode)) = self.store.episode(id) else {
+            return;
+        };
+        if episode.audio_url.is_empty() {
+            self.toast("This episode has no audio link");
+            return;
+        }
+        self.toast("Downloading…");
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let dir = podcast_gtk::paths::downloads_dir();
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                let _ = tx.send(Work::Toast(err.to_string()));
+                return;
+            }
+            let dest = dir.join(net::download_filename(episode.id, &episode.audio_url));
+            match net::download_to(&episode.audio_url, &dest) {
+                Ok(()) => {
+                    let path = dest.to_string_lossy().to_string();
+                    if let Err(err) = store.set_local_path(episode.id, Some(&path)) {
+                        let _ = tx.send(Work::Toast(err));
+                        return;
+                    }
+                    let chapters = chapters::chapters_in_file(&dest);
+                    if !chapters.is_empty() {
+                        let _ = store.replace_chapters(episode.id, &chapters);
+                        let _ = tx.send(Work::Chapters(episode.id));
+                    }
+                    let _ = tx.send(Work::Toast(format!("Downloaded {}", episode.title)));
+                    let _ = tx.send(Work::Reload);
+                }
+                Err(err) => {
+                    let _ = tx.send(Work::Toast(err));
+                }
+            }
+        });
+    }
+
+    fn remove_download(&self, id: i64) {
+        if let Ok(Some(episode)) = self.store.episode(id) {
+            if let Some(path) = episode.local_path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = self.store.set_local_path(id, None);
+        self.reload_lists();
+        self.toast("Download removed");
+    }
+
+    fn refresh_all(&self) {
+        let shows = self.store.shows().unwrap_or_default();
+        if shows.is_empty() {
+            self.toast("No shows to refresh");
+            return;
+        }
+        self.toast(&format!("Refreshing {} shows", shows.len()));
+        for show in shows {
+            self.refresh_show(show.id, show.feed_url, show.title);
+        }
+    }
+
+    fn refresh_show(&self, id: i64, url: String, title: String) {
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            match net::fetch_feed(&url) {
+                Ok(feed) => {
+                    if let Err(err) = store.apply_feed(id, &feed) {
+                        let _ = tx.send(Work::Toast(format!("{title}: {err}")));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Work::Toast(format!("{title}: {err}")));
+                }
+            }
+            let _ = tx.send(Work::Reload);
+        });
+    }
+
+    fn subscribe_feed(&self, url: &str, title: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            self.toast("Enter a feed URL");
+            return;
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            self.toast("Feed URL must start with http:// or https://");
+            return;
+        }
+        match self.store.subscribe(url, title) {
+            Ok(id) => {
+                self.toast("Subscribed. Fetching episodes…");
+                self.refresh_show(id, url.to_string(), title.to_string());
+                self.reload_lists();
+                self.show_view("shows");
+            }
+            Err(err) => self.toast(&err),
+        }
+    }
+
+    fn open_show(&self, id: i64) {
+        let Ok(shows) = self.store.shows() else {
+            return;
+        };
+        let Some(show) = shows.into_iter().find(|show| show.id == id) else {
+            return;
+        };
+        let episodes = self.store.episodes_for_show(id).unwrap_or_default();
+        let list = episode_list();
+        self.fill_episode_list(&list, &episodes, RowKind::Library);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        scroll.set_child(Some(&view_pane(&list, "This show has no episodes yet.")));
+        let header = adw::HeaderBar::new();
+        let remove = gtk::Button::with_label("Unsubscribe");
+        remove.add_css_class("destructive-action");
+        header.pack_end(&remove);
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&scroll));
+        let page = adw::NavigationPage::new(&toolbar, &show.title);
+        let this = self.rc();
+        let show_id = show.id;
+        let show_title = show.title.clone();
+        remove.connect_clicked(move |_| this.confirm_unsubscribe(show_id, show_title.clone()));
+        self.nav.push(&page);
+    }
+
+    fn confirm_unsubscribe(&self, id: i64, title: String) {
+        let dialog = adw::AlertDialog::builder()
+            .heading("Unsubscribe?")
+            .body(format!(
+                "{title} and its episodes will be removed from this device."
+            ))
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("remove", "Unsubscribe");
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        let this = self.rc();
+        dialog.connect_response(None, move |dialog, response| {
+            if response == "remove" {
+                if let Err(err) = this.store.unsubscribe(id) {
+                    this.toast(&err);
+                } else {
+                    this.toast("Unsubscribed");
+                    this.nav.pop();
+                    this.reload_lists();
+                }
+            }
+            dialog.close();
+        });
+        dialog.present(Some(&self.win));
+    }
+
+    fn open_now_playing(&self) {
+        let tag = self.nav.visible_page().and_then(|page| page.tag());
+        if tag.as_deref() != Some("now-playing") {
+            self.nav.push(&self.np_page);
+        }
+        self.fill_chapters();
+    }
+
+    fn fill_chapters(&self) {
+        clear(&self.np_chapters);
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let chapters = self.store.chapters(episode.id).unwrap_or_default();
+        for chapter in chapters {
+            let row = gtk::ListBoxRow::new();
+            let label = gtk::Label::new(Some(&format!(
+                "{}  {}",
+                model::format_clock(chapter.start_ms),
+                chapter.title
+            )));
+            label.set_halign(gtk::Align::Start);
+            label.set_margin_top(8);
+            label.set_margin_bottom(8);
+            label.set_margin_start(12);
+            label.set_margin_end(12);
+            row.set_child(Some(&label));
+            row.set_widget_name(&chapter.start_ms.to_string());
+            self.np_chapters.append(&row);
+        }
+    }
+
+    fn attach_local_chapters(&self, episode: &Episode) {
+        let Some(path) = episode.local_path.as_ref() else {
+            return;
+        };
+        let chapters = chapters::chapters_in_file(std::path::Path::new(path));
+        if !chapters.is_empty() {
+            let _ = self.store.replace_chapters(episode.id, &chapters);
+        }
+    }
+
+    fn fetch_remote_chapters(&self, id: i64, url: String) {
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let Ok(text) = net::fetch_text(&url) else {
+                return;
+            };
+            let Ok(parsed) = chapters::chapters_from_podcast_json(&text).or_else(|_| {
+                // Some feeds point at Podcast Index JSON with the same shape.
+                chapters::chapters_from_podcast_json(&text)
+            }) else {
+                return;
+            };
+            if parsed.is_empty() {
+                return;
+            }
+            let _ = store.replace_chapters(id, &parsed);
+            let _ = tx.send(Work::Chapters(id));
+        });
+    }
+
+    fn speed_menu(&self, button: &gtk::Button) {
+        let pop = gtk::Popover::new();
+        pop.set_parent(button);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
+            let choice = gtk::Button::with_label(&speed_label(speed));
+            choice.add_css_class("flat");
+            let this = self.rc();
+            choice.connect_clicked(move |btn| {
+                this.set_speed(speed);
+                if let Some(pop) = btn.ancestor(gtk::Popover::static_type()) {
+                    pop.downcast::<gtk::Popover>().unwrap().popdown();
+                }
+            });
+            box_.append(&choice);
+        }
+        pop.set_child(Some(&box_));
+        pop.popup();
+    }
+
+    fn sleep_menu(&self, button: &gtk::Button) {
+        let pop = gtk::Popover::new();
+        pop.set_parent(button);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let choices: &[(&str, Option<u64>)] = &[
+            ("Off", None),
+            ("15 minutes", Some(15)),
+            ("30 minutes", Some(30)),
+            ("45 minutes", Some(45)),
+            ("60 minutes", Some(60)),
+            ("End of episode", None),
+        ];
+        for (index, (label, minutes)) in choices.iter().enumerate() {
+            let choice = gtk::Button::with_label(label);
+            choice.add_css_class("flat");
+            let this = self.rc();
+            let label = (*label).to_string();
+            choice.connect_clicked(move |btn| {
+                if label == "End of episode" {
+                    this.play.borrow_mut().sleep_at_end = true;
+                    this.play.borrow_mut().sleep_until = None;
+                    this.np_sleep.set_label("End");
+                    this.toast("Will pause at the end of this episode");
+                } else if let Some(minutes) = *minutes {
+                    this.play.borrow_mut().sleep_at_end = false;
+                    this.play.borrow_mut().sleep_until =
+                        Some(Instant::now() + Duration::from_secs(minutes * 60));
+                    this.np_sleep.set_label(&format!("{minutes} min"));
+                    this.toast(&format!("Sleep timer: {minutes} minutes"));
+                } else {
+                    this.play.borrow_mut().sleep_at_end = false;
+                    this.play.borrow_mut().sleep_until = None;
+                    this.np_sleep.set_label("Sleep");
+                    this.toast("Sleep timer off");
+                }
+                let _ = index;
+                if let Some(pop) = btn.ancestor(gtk::Popover::static_type()) {
+                    pop.downcast::<gtk::Popover>().unwrap().popdown();
+                }
+            });
+            box_.append(&choice);
+        }
+        pop.set_child(Some(&box_));
+        pop.popup();
+    }
+
+    fn preferences(&self) {
+        let dialog = adw::Dialog::new();
+        dialog.set_title("Preferences");
+        dialog.set_content_width(380);
+        dialog.set_content_height(280);
+        let header = adw::HeaderBar::new();
+        let page = adw::PreferencesPage::new();
+        let group = adw::PreferencesGroup::new();
+        group.set_title("Skip buttons");
+        group.set_description(Some(
+            "Shown on the player. Defaults are 10 seconds back and 30 seconds forward.",
+        ));
+        let back = spin_row("Skip back (seconds)", self.store.skip_back_ms() / 1000);
+        let forward = spin_row(
+            "Skip forward (seconds)",
+            self.store.skip_forward_ms() / 1000,
+        );
+        group.add(&back.row);
+        group.add(&forward.row);
+        page.add(&group);
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&page));
+        dialog.set_child(Some(&toolbar));
+        let store = self.store.clone();
+        let this_back = back.spin.clone();
+        let this_fwd = forward.spin.clone();
+        let weak_labels = (
+            self.bar_back.clone(),
+            self.bar_fwd.clone(),
+            self.np_back.clone(),
+            self.np_fwd.clone(),
+        );
+        back.spin.connect_value_changed(move |spin| {
+            let _ = store.set_setting("skip_back_ms", &((spin.value() as i64) * 1000).to_string());
+            apply_skip_labels(
+                &weak_labels.0,
+                &weak_labels.2,
+                &weak_labels.1,
+                &weak_labels.3,
+                &store,
+            );
+            let _ = &this_fwd;
+            let _ = &this_back;
+        });
+        let store = self.store.clone();
+        let labels = (
+            self.bar_back.clone(),
+            self.bar_fwd.clone(),
+            self.np_back.clone(),
+            self.np_fwd.clone(),
+        );
+        forward.spin.connect_value_changed(move |spin| {
+            let _ = store.set_setting(
+                "skip_forward_ms",
+                &((spin.value() as i64) * 1000).to_string(),
+            );
+            apply_skip_labels(&labels.0, &labels.2, &labels.1, &labels.3, &store);
+        });
+        dialog.present(Some(&self.win));
+    }
+
+    fn refresh_skip_labels(&self) {
+        apply_skip_labels(
+            &self.bar_back,
+            &self.np_back,
+            &self.bar_fwd,
+            &self.np_fwd,
+            &self.store,
+        );
+    }
+
+    fn import_opml(&self) {
+        let dialog = gtk::FileDialog::builder()
+            .title("Import OPML")
+            .modal(true)
+            .build();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("OPML"));
+        filter.add_pattern("*.opml");
+        filter.add_pattern("*.xml");
+        dialog.set_default_filter(Some(&filter));
+        let this = self.rc();
+        dialog.open(Some(&self.win), None::<&gio::Cancellable>, move |result| {
+            let Ok(file) = result else {
+                return;
+            };
+            let Ok((bytes, _)) = file.load_contents(None::<&gio::Cancellable>) else {
+                this.toast("Could not read that file");
+                return;
+            };
+            let xml = String::from_utf8_lossy(&bytes);
+            let outlines = match opml::parse(&xml) {
+                Ok(outlines) => outlines,
+                Err(err) => {
+                    this.toast(&err);
+                    return;
+                }
+            };
+            let count = outlines.len();
+            for outline in outlines {
+                let title = if outline.title.is_empty() {
+                    outline.feed_url.clone()
+                } else {
+                    outline.title
+                };
+                if let Ok(id) = this.store.subscribe(&outline.feed_url, &title) {
+                    this.refresh_show(id, outline.feed_url, title);
+                }
+            }
+            this.toast(&format!("Importing {count} feeds"));
+            this.reload_lists();
+            this.show_view("shows");
+        });
+    }
+
+    fn export_opml(&self) {
+        let shows = self.store.shows().unwrap_or_default();
+        let triples: Vec<(String, String, String)> = shows
+            .into_iter()
+            .map(|show| (show.title, show.feed_url, show.site_url))
+            .collect();
+        let xml = opml::export(&triples);
+        let dialog = gtk::FileDialog::builder()
+            .title("Export OPML")
+            .initial_name("podcasts.opml")
+            .modal(true)
+            .build();
+        let this_win = self.win.clone();
+        let toast = self.toast.clone();
+        dialog.save(Some(&self.win), None::<&gio::Cancellable>, move |result| {
+            let Ok(file) = result else {
+                return;
+            };
+            let Some(path) = file.path() else {
+                return;
+            };
+            match std::fs::write(&path, &xml) {
+                Ok(()) => toast.add_toast(adw::Toast::new("Exported OPML")),
+                Err(err) => toast.add_toast(adw::Toast::new(&err.to_string())),
+            }
+            let _ = this_win;
+        });
+    }
+
+    fn shortcuts(&self) {
+        let back = self.store.skip_back_ms() / 1000;
+        let forward = self.store.skip_forward_ms() / 1000;
+        let dialog = adw::AlertDialog::builder()
+            .heading("Keyboard shortcuts")
+            .body(format!(
+                "Space    Play or pause\n−{back} / +{forward}    Skip, on the player bar\nCtrl+R    Refresh feeds\nCtrl+,    Preferences\nCtrl+Q    Quit and save the position\n\nClosing the window while audio is playing hides Podcast GTK and leaves the episode running. Pausing after that quits."
+            ))
+            .build();
+        dialog.add_response("close", "Close");
+        dialog.present(Some(&self.win));
+    }
+
+    fn about(&self) {
+        let about = adw::AboutWindow::builder()
+            .application_name("Podcast GTK")
+            .application_icon("io.github.isyourbrainfoss.PodcastGtk")
+            .developer_name("Isyour Brainfoss")
+            .version(env!("CARGO_PKG_VERSION"))
+            .license_type(gtk::License::Gpl30)
+            .comments("Remembers the episode and the position, and keeps a listening queue.")
+            .website("https://github.com/isyourbrainfoss/podcast-gtk")
+            .issue_url("https://github.com/isyourbrainfoss/podcast-gtk/issues")
+            .copyright("© 2026 Isyour Brainfoss")
+            .transient_for(&self.win)
+            .build();
+        about.present();
+    }
+
+    fn refresh_chrome(&self) {
+        let episode = self.play.borrow().episode.clone();
+        let position = self.current_position();
+        let duration = episode.as_ref().and_then(|e| e.duration_ms).or_else(|| {
+            if self.player.has_media() {
+                self.player.duration_ms()
+            } else {
+                None
+            }
+        });
+        let title = episode
+            .as_ref()
+            .map(|e| e.title.as_str())
+            .unwrap_or("Nothing playing");
+        let show = episode
+            .as_ref()
+            .map(|e| e.show_title.as_str())
+            .unwrap_or("");
+        self.bar_title.set_text(title);
+        self.np_title.set_text(title);
+        self.bar_sub.set_text(show);
+        self.np_show.set_text(show);
+        self.bar_pos.set_text(&model::format_clock(position));
+        self.np_pos.set_text(&model::format_clock(position));
+        self.np_dur.set_text(
+            &duration
+                .map(model::format_clock)
+                .unwrap_or_else(|| "–".into()),
+        );
+        let playing = self.player.is_playing();
+        let icon = if playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        };
+        self.bar_play.set_icon_name(icon);
+        self.np_play.set_icon_name(icon);
+        self.bar_play
+            .set_tooltip_text(Some(if playing { "Pause" } else { "Play" }));
+        if self.play.borrow().scrub_until <= Instant::now() {
+            let upper = duration.unwrap_or(position.max(1)).max(position).max(1) as f64;
+            self.np_scale.set_range(0.0, upper);
+            self.np_scale.set_value(position as f64);
+        }
+        self.np_speed
+            .set_label(&speed_label(self.play.borrow().speed));
+    }
+
+    fn publish_mpris(&self, seeked: bool) {
+        if self.mpris.borrow().is_none() {
+            return;
+        }
+        let snap = self.mpris_snap();
+        let mpris = self.mpris.borrow();
+        let Some(mpris) = mpris.as_ref() else {
+            return;
+        };
+        if seeked {
+            mpris.seeked(snap.position_us);
+        }
+        mpris.publish(snap);
+    }
+
+    fn mpris_snap(&self) -> mpris::Snap {
+        let episode = self.play.borrow().episode.clone();
+        let has_track = episode.is_some();
+        let position = self.current_position().saturating_mul(1000);
+        let length = episode
+            .as_ref()
+            .and_then(|e| e.duration_ms)
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        let can_go_next = self.next_queue_id().is_some();
+        mpris::Snap {
+            playback: playback::playback_status_name(self.player.is_playing(), has_track).into(),
+            title: episode
+                .as_ref()
+                .map(|e| e.title.clone())
+                .unwrap_or_default(),
+            artist: episode
+                .as_ref()
+                .map(|e| e.show_title.clone())
+                .unwrap_or_default(),
+            url: episode.as_ref().map(model::media_uri).unwrap_or_default(),
+            position_us: position,
+            length_us: length,
+            rate: self.play.borrow().speed,
+            can_go_next,
+            can_seek: has_track,
+            has_track,
+            track: episode
+                .as_ref()
+                .map(|e| format!("/org/mpris/MediaPlayer2/PodcastGtk/Episode{}", e.id))
+                .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".into()),
+        }
+    }
+
+    fn next_queue_id(&self) -> Option<i64> {
+        let ids = self.store.queue_ids().ok()?;
+        let current = self.play.borrow().episode.as_ref().map(|e| e.id);
+        match current {
+            Some(id) => match ids.iter().position(|item| *item == id) {
+                Some(index) => ids.get(index + 1).copied(),
+                None => ids.first().copied(),
+            },
+            None => ids.first().copied(),
+        }
+    }
+
+    fn drain_mpris(&self) {
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = self.mpris_rx.borrow_mut().try_recv() {
+            cmds.push(cmd);
+        }
+        for cmd in cmds {
+            self.handle_mpris(cmd);
+        }
+    }
+
+    fn handle_mpris(&self, cmd: Cmd) {
+        match cmd {
+            Cmd::Raise => {
+                self.win.set_visible(true);
+                self.win.present();
+            }
+            Cmd::Quit => {
+                self.flush_position();
+                self.inhibit.set_playing(false);
+                self.app.quit();
+            }
+            Cmd::Play => {
+                if !self.player.is_playing() {
+                    self.toggle_play();
+                }
+            }
+            Cmd::PlayPause => self.toggle_play(),
+            Cmd::Pause => {
+                if self.player.is_playing() {
+                    self.user_pause();
+                }
+            }
+            Cmd::Stop => self.user_stop(),
+            Cmd::Next => {
+                if let Some(id) = self.next_queue_id() {
+                    self.play_id(id, true, true);
+                }
+            }
+            Cmd::Previous => {
+                if self.current_position() > 3_000 {
+                    self.seek_to(0);
+                } else if let Some(id) = self.previous_queue_id() {
+                    self.play_id(id, true, true);
+                } else {
+                    self.seek_to(0);
+                }
+            }
+            Cmd::Seek(offset_us) => self.skip(offset_us / 1000),
+            Cmd::SetPosition(position_us) => self.seek_to(position_us / 1000),
+            Cmd::SetRate(rate) => self.set_speed(rate),
+        }
+    }
+
+    fn previous_queue_id(&self) -> Option<i64> {
+        let ids = self.store.queue_ids().ok()?;
+        let current = self.play.borrow().episode.as_ref().map(|e| e.id)?;
+        let index = ids.iter().position(|item| *item == current)?;
+        if index == 0 {
+            None
+        } else {
+            ids.get(index - 1).copied()
+        }
+    }
+
+    fn drain_work(&self) {
+        let mut batch = Vec::new();
+        while let Ok(work) = self.work_rx.borrow_mut().try_recv() {
+            batch.push(work);
+        }
+        let mut reload = false;
+        for work in batch {
+            match work {
+                Work::Reload => reload = true,
+                Work::Toast(text) => self.toast(&text),
+                Work::Search(hits) => self.show_hits(hits),
+                Work::Chapters(id) => {
+                    let current = self.play.borrow().episode.as_ref().map(|e| e.id);
+                    if current == Some(id) {
+                        self.fill_chapters();
+                    }
+                }
+            }
+        }
+        if reload {
+            self.reload_lists();
+        }
+    }
+
+    fn show_hits(&self, hits: Vec<ItunesHit>) {
+        clear(&self.search_results);
+        if hits.is_empty() {
+            self.toast("No podcasts found");
+        }
+        for hit in &hits {
+            let row = gtk::ListBoxRow::new();
+            let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            box_.set_margin_top(8);
+            box_.set_margin_bottom(8);
+            box_.set_margin_start(12);
+            box_.set_margin_end(12);
+            let title = gtk::Label::new(Some(&hit.name));
+            title.set_halign(gtk::Align::Start);
+            title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let author = gtk::Label::new(Some(&hit.author));
+            author.add_css_class("dim-label");
+            author.add_css_class("caption");
+            author.set_halign(gtk::Align::Start);
+            box_.append(&title);
+            box_.append(&author);
+            row.set_child(Some(&box_));
+            self.search_results.append(&row);
+        }
+        *self.hits.borrow_mut() = hits;
+    }
+
+    fn toast(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_timeout(3);
+        self.toast.add_toast(toast);
+    }
+
+    fn schedule_capture(&self, width: i32, height: i32) {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+        let view = std::env::var("PODCAST_GTK_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
+        let this = self.rc();
+        glib::timeout_add_local_once(Duration::from_millis(700), move || {
+            if view == "now-playing" {
+                this.show_view("continue");
+                this.open_now_playing();
+            } else if VIEWS.iter().any(|item| item.0 == view) {
+                this.show_view(&view);
+                let mut index = 0;
+                while let Some(row) = this.sidebar.row_at_index(index) {
+                    if row.widget_name() == view {
+                        this.sidebar.select_row(Some(&row));
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            let this = this.clone();
+            glib::timeout_add_local_once(Duration::from_millis(400), move || {
+                this.capture_resize(width, height, 0);
+            });
+        });
+    }
+
+    fn capture_resize(&self, width: i32, height: i32, tries: u8) {
+        let Some(content) = self.win.content() else {
+            return;
+        };
+        if tries < 6 && (content.width() != width || content.height() != height) {
+            self.win.set_default_size(
+                self.win.default_width() + width - content.width(),
+                self.win.default_height() + height - content.height(),
+            );
+            let this = self.rc();
+            glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                this.capture_resize(width, height, tries + 1);
+            });
+            return;
+        }
+        let this = self.rc();
+        glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            let paint = gtk::WidgetPaintable::new(Some(&this.win));
+            let snapshot = gtk::Snapshot::new();
+            paint.snapshot(
+                snapshot.upcast_ref::<gtk::gdk::Snapshot>(),
+                this.win.width() as f64,
+                this.win.height() as f64,
+            );
+            let Some(node) = snapshot.to_node() else {
+                eprintln!("podcast-gtk: screenshot has no render node");
+                this.win.close();
+                return;
+            };
+            let Some(content) = this.win.content() else {
+                return;
+            };
+            let Some(origin) =
+                content.compute_point(&this.win, &gtk::graphene::Point::new(0.0, 0.0))
+            else {
+                return;
+            };
+            let rect = gtk::graphene::Rect::new(
+                origin.x(),
+                origin.y(),
+                content.width() as f32,
+                content.height() as f32,
+            );
+            let Some(renderer) = this.win.renderer() else {
+                eprintln!("podcast-gtk: no renderer");
+                this.win.close();
+                return;
+            };
+            let texture = renderer.render_texture(&node, Some(&rect));
+            let path =
+                std::env::var("PODCAST_GTK_CAPTURE").unwrap_or_else(|_| "screenshot.png".into());
+            if let Err(err) = texture.save_to_png(&path) {
+                eprintln!("podcast-gtk: save screenshot: {err}");
+            }
+            this.win.close();
+        });
+    }
+}
+
+struct Bar {
+    row: gtk::Box,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    play: gtk::Button,
+    back: gtk::Button,
+    forward: gtk::Button,
+    position: gtk::Label,
+}
+
+fn player_bar() -> Bar {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.set_margin_top(6);
+    row.set_margin_bottom(6);
+    row.set_margin_start(8);
+    row.set_margin_end(8);
+    let back = gtk::Button::with_label("−10");
+    back.set_tooltip_text(Some("Skip back 10 seconds"));
+    back.add_css_class("flat");
+    let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    play.set_tooltip_text(Some("Play"));
+    play.add_css_class("circular");
+    let forward = gtk::Button::with_label("+30");
+    forward.set_tooltip_text(Some("Skip forward 30 seconds"));
+    forward.add_css_class("flat");
+    let text_btn = gtk::Button::new();
+    text_btn.add_css_class("flat");
+    text_btn.set_hexpand(true);
+    text_btn.set_tooltip_text(Some("Now playing"));
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let title = gtk::Label::new(Some("Nothing playing"));
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_halign(gtk::Align::Start);
+    title.set_xalign(0.0);
+    let subtitle = gtk::Label::new(None);
+    subtitle.add_css_class("dim-label");
+    subtitle.add_css_class("caption");
+    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    subtitle.set_halign(gtk::Align::Start);
+    text.append(&title);
+    text.append(&subtitle);
+    text_btn.set_child(Some(&text));
+    let position = gtk::Label::new(Some("0:00"));
+    position.add_css_class("caption");
+    position.add_css_class("dim-label");
+    row.append(&back);
+    row.append(&play);
+    row.append(&forward);
+    row.append(&text_btn);
+    row.append(&position);
+    Bar {
+        row,
+        title,
+        subtitle,
+        play,
+        back,
+        forward,
+        position,
+    }
+}
+
+struct NowPlaying {
+    title: gtk::Label,
+    show: gtk::Label,
+    scale: gtk::Scale,
+    position: gtk::Label,
+    duration: gtk::Label,
+    play: gtk::Button,
+    back: gtk::Button,
+    forward: gtk::Button,
+    speed: gtk::Button,
+    sleep: gtk::Button,
+    chapters: gtk::ListBox,
+}
+
+fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
+    let title = gtk::Label::new(Some("Nothing playing"));
+    title.add_css_class("title-2");
+    title.set_wrap(true);
+    title.set_halign(gtk::Align::Start);
+    title.set_xalign(0.0);
+    let show = gtk::Label::new(None);
+    show.add_css_class("dim-label");
+    show.set_halign(gtk::Align::Start);
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1000.0);
+    scale.set_draw_value(false);
+    scale.set_hexpand(true);
+    let position = gtk::Label::new(Some("0:00"));
+    position.add_css_class("caption");
+    let duration = gtk::Label::new(Some("–"));
+    duration.add_css_class("caption");
+    let times = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    times.append(&position);
+    let spacer = gtk::Label::new(None);
+    spacer.set_hexpand(true);
+    times.append(&spacer);
+    times.append(&duration);
+    let back = gtk::Button::with_label("−10");
+    back.add_css_class("pill");
+    back.set_tooltip_text(Some("Skip back 10 seconds"));
+    let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    play.add_css_class("circular");
+    play.add_css_class("suggested-action");
+    let forward = gtk::Button::with_label("+30");
+    forward.add_css_class("pill");
+    forward.set_tooltip_text(Some("Skip forward 30 seconds"));
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    controls.set_halign(gtk::Align::Center);
+    controls.set_margin_top(8);
+    controls.append(&back);
+    controls.append(&play);
+    controls.append(&forward);
+    let speed = gtk::Button::with_label("1×");
+    speed.set_tooltip_text(Some("Playback speed"));
+    let sleep = gtk::Button::with_label("Sleep");
+    sleep.set_tooltip_text(Some("Sleep timer"));
+    let extras = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    extras.set_halign(gtk::Align::Center);
+    extras.append(&speed);
+    extras.append(&sleep);
+    let chapter_label = gtk::Label::new(Some("Chapters"));
+    chapter_label.add_css_class("heading");
+    chapter_label.set_halign(gtk::Align::Start);
+    chapter_label.set_margin_top(12);
+    let chapters = gtk::ListBox::new();
+    chapters.add_css_class("boxed-list");
+    chapters.set_selection_mode(gtk::SelectionMode::None);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    body.set_margin_top(12);
+    body.set_margin_bottom(12);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.append(&title);
+    body.append(&show);
+    body.append(&scale);
+    body.append(&times);
+    body.append(&controls);
+    body.append(&extras);
+    body.append(&chapter_label);
+    body.append(&chapters);
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&body));
+    let header = adw::HeaderBar::new();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroll));
+    let page = adw::NavigationPage::builder()
+        .title("Now playing")
+        .tag("now-playing")
+        .child(&toolbar)
+        .build();
+    (
+        page,
+        NowPlaying {
+            title,
+            show,
+            scale,
+            position,
+            duration,
+            play,
+            back,
+            forward,
+            speed,
+            sleep,
+            chapters,
+        },
+    )
+}
+
+fn subscribe_dialog() -> adw::Dialog {
+    let dialog = adw::Dialog::new();
+    dialog.set_title("Subscribe");
+    dialog.set_content_width(400);
+    dialog.set_content_height(520);
+    let header = adw::HeaderBar::new();
+    let url = gtk::Entry::new();
+    url.set_placeholder_text(Some("https://example.com/feed.xml"));
+    url.set_widget_name("feed-url");
+    let subscribe = gtk::Button::with_label("Subscribe");
+    subscribe.add_css_class("suggested-action");
+    subscribe.set_widget_name("subscribe");
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search Apple Podcasts"));
+    search.set_widget_name("itunes-search");
+    let find = gtk::Button::with_label("Search");
+    find.set_widget_name("itunes-go");
+    let results = gtk::Label::new(None);
+    results.set_widget_name("search-results");
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    box_.set_margin_top(12);
+    box_.set_margin_bottom(12);
+    box_.set_margin_start(12);
+    box_.set_margin_end(12);
+    let rss = gtk::Label::new(Some("RSS or Atom URL"));
+    rss.set_halign(gtk::Align::Start);
+    rss.add_css_class("heading");
+    let apple = gtk::Label::new(Some("Apple Podcasts"));
+    apple.set_halign(gtk::Align::Start);
+    apple.add_css_class("heading");
+    apple.set_margin_top(8);
+    box_.append(&rss);
+    box_.append(&url);
+    box_.append(&subscribe);
+    box_.append(&apple);
+    box_.append(&search);
+    box_.append(&find);
+    box_.append(&results);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&box_));
+    dialog.set_child(Some(&toolbar));
+    dialog
+}
+
+fn side_row(name: &str, title: &str, icon: &str) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.set_widget_name(name);
+    let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    box_.set_margin_top(10);
+    box_.set_margin_bottom(10);
+    box_.set_margin_start(8);
+    box_.set_margin_end(8);
+    box_.append(&gtk::Image::from_icon_name(icon));
+    let label = gtk::Label::new(Some(title));
+    label.set_halign(gtk::Align::Start);
+    label.set_hexpand(true);
+    box_.append(&label);
+    row.set_child(Some(&box_));
+    row
+}
+
+fn episode_subtitle(episode: &Episode) -> String {
+    let length = episode
+        .duration_ms
+        .map(model::format_clock)
+        .unwrap_or_else(|| "–".into());
+    let progress = if episode.position_ms > 0 {
+        format!("{} / {length}", model::format_clock(episode.position_ms))
+    } else {
+        length
+    };
+    if episode.show_title.is_empty() {
+        progress
+    } else {
+        format!("{} · {progress}", episode.show_title)
+    }
+}
+
+fn episode_list() -> gtk::ListBox {
+    let list = gtk::ListBox::new();
+    list.add_css_class("boxed-list");
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list
+}
+
+fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
+    let status = adw::StatusPage::new();
+    status.set_title("Nothing here");
+    status.set_description(Some(empty));
+    status.set_icon_name(Some("podcast-gtk-symbolic"));
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(720);
+    clamp.set_margin_top(12);
+    clamp.set_margin_bottom(12);
+    clamp.set_margin_start(12);
+    clamp.set_margin_end(12);
+    clamp.set_child(Some(list));
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&clamp));
+    let stack = gtk::Stack::new();
+    stack.add_named(&scroll, Some("list"));
+    stack.add_named(&status, Some("empty"));
+    stack.set_visible_child_name("empty");
+    stack
+}
+
+fn show_row(show: &Show) -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.set_widget_name(&format!("s{}", show.id));
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    box_.set_margin_top(8);
+    box_.set_margin_bottom(8);
+    box_.set_margin_start(12);
+    box_.set_margin_end(12);
+    let title = gtk::Label::new(Some(&show.title));
+    title.set_halign(gtk::Align::Start);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let author = gtk::Label::new(Some(if show.author.is_empty() {
+        show.feed_url.as_str()
+    } else {
+        show.author.as_str()
+    }));
+    author.add_css_class("dim-label");
+    author.add_css_class("caption");
+    author.set_halign(gtk::Align::Start);
+    author.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    box_.append(&title);
+    box_.append(&author);
+    row.set_child(Some(&box_));
+    row
+}
+
+fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_tooltip_text(Some(tooltip));
+    button.add_css_class("flat");
+    button.set_valign(gtk::Align::Center);
+    button
+}
+
+fn clear(list: &gtk::ListBox) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+}
+
+fn set_empty(list: &gtk::ListBox, empty: bool) {
+    let Some(stack) = list
+        .parent()
+        .and_then(|w| w.parent())
+        .and_then(|w| w.parent())
+        .and_downcast::<gtk::Stack>()
+    else {
+        return;
+    };
+    stack.set_visible_child_name(if empty { "empty" } else { "list" });
+}
+
+fn app_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("Subscribe"), Some("win.subscribe"));
+    menu.append(Some("Refresh"), Some("win.refresh"));
+    menu.append(Some("Import OPML"), Some("win.import-opml"));
+    menu.append(Some("Export OPML"), Some("win.export-opml"));
+    menu.append(Some("Preferences"), Some("win.preferences"));
+    menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+    menu.append(Some("About Podcast GTK"), Some("win.about"));
+    menu.append(Some("Quit"), Some("win.quit"));
+    menu
+}
+
+struct SpinRow {
+    row: adw::ActionRow,
+    spin: gtk::SpinButton,
+}
+
+fn spin_row(title: &str, seconds: i64) -> SpinRow {
+    let row = adw::ActionRow::new();
+    row.set_title(title);
+    let spin = gtk::SpinButton::with_range(1.0, 180.0, 1.0);
+    spin.set_value(seconds.max(1) as f64);
+    spin.set_valign(gtk::Align::Center);
+    row.add_suffix(&spin);
+    SpinRow { row, spin }
+}
+
+fn apply_skip_labels(
+    bar_back: &gtk::Button,
+    np_back: &gtk::Button,
+    bar_fwd: &gtk::Button,
+    np_fwd: &gtk::Button,
+    store: &Store,
+) {
+    let back = store.skip_back_ms() / 1000;
+    let forward = store.skip_forward_ms() / 1000;
+    bar_back.set_label(&format!("−{back}"));
+    np_back.set_label(&format!("−{back}"));
+    bar_fwd.set_label(&format!("+{forward}"));
+    np_fwd.set_label(&format!("+{forward}"));
+    bar_back.set_tooltip_text(Some(&format!("Skip back {back} seconds")));
+    np_back.set_tooltip_text(Some(&format!("Skip back {back} seconds")));
+    bar_fwd.set_tooltip_text(Some(&format!("Skip forward {forward} seconds")));
+    np_fwd.set_tooltip_text(Some(&format!("Skip forward {forward} seconds")));
+}
+
+fn speed_label(speed: f64) -> String {
+    if (speed - speed.round()).abs() < 0.01 {
+        format!("{}×", speed.round() as i64)
+    } else {
+        format!("{speed}×")
+    }
+}
+
+fn parse_size(default_w: i32, default_h: i32) -> (i32, i32) {
+    let Ok(raw) = std::env::var("PODCAST_GTK_SIZE") else {
+        return (default_w, default_h);
+    };
+    let mut parts = raw.split('x');
+    let width = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_w);
+    let height = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_h);
+    (width, height)
+}
+
+fn apply_scheme() {
+    let Ok(scheme) = std::env::var("PODCAST_GTK_COLOR_SCHEME") else {
+        return;
+    };
+    let manager = adw::StyleManager::default();
+    manager.set_color_scheme(match scheme.as_str() {
+        "dark" => adw::ColorScheme::ForceDark,
+        "light" => adw::ColorScheme::ForceLight,
+        _ => adw::ColorScheme::Default,
+    });
+}
+
+fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+    if widget.widget_name() == name {
+        return Some(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = find_named(&current, name) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+fn replace_child(parent: &gtk::Widget, old: &gtk::Widget, new_child: &impl IsA<gtk::Widget>) {
+    if let Some(box_) = parent.downcast_ref::<gtk::Box>() {
+        box_.remove(old);
+        box_.append(new_child);
+    }
+}
+
+fn libc_sigint() -> i32 {
+    2
+}
+
+fn libc_sigterm() -> i32 {
+    15
+}
+
+// The subscribe and search buttons are named widgets. Wire them once the
+// dialog exists by walking from Window::new via a second pass.
+impl Window {
+    fn wire_subscribe(&self) {
+        let Some(child) = self.subscribe_dialog.child() else {
+            return;
+        };
+        let this = self.rc();
+        if let Some(button) = find_named(&child, "subscribe").and_downcast::<gtk::Button>() {
+            let this = this.clone();
+            button.connect_clicked(move |_| {
+                let url = this
+                    .subscribe_dialog
+                    .child()
+                    .as_ref()
+                    .and_then(|w| find_named(w, "feed-url"))
+                    .and_downcast::<gtk::Entry>()
+                    .map(|entry| entry.text().to_string())
+                    .unwrap_or_default();
+                this.subscribe_feed(&url, "");
+            });
+        }
+        if let Some(button) = find_named(&child, "itunes-go").and_downcast::<gtk::Button>() {
+            button.connect_clicked(move |_| this.search_itunes());
+        }
+        if let Some(entry) = find_named(&child, "itunes-search").and_downcast::<gtk::SearchEntry>()
+        {
+            let this = self.rc();
+            entry.connect_activate(move |_| this.search_itunes());
+        }
+        let this = self.rc();
+        self.np_chapters.connect_row_activated(move |_, row| {
+            if let Ok(ms) = row.widget_name().parse::<i64>() {
+                this.seek_to(ms);
+            }
+        });
+    }
+
+    fn search_itunes(&self) {
+        let Some(child) = self.subscribe_dialog.child() else {
+            return;
+        };
+        let Some(entry) = find_named(&child, "itunes-search").and_downcast::<gtk::SearchEntry>()
+        else {
+            return;
+        };
+        let term = entry.text().to_string();
+        if term.trim().is_empty() {
+            self.toast("Type a show name");
+            return;
+        }
+        self.toast("Searching…");
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || match net::search_itunes(&term) {
+            Ok(hits) => {
+                let _ = tx.send(Work::Search(hits));
+            }
+            Err(err) => {
+                let _ = tx.send(Work::Toast(err));
+            }
+        });
+    }
+}

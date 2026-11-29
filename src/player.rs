@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Playback through GStreamer's `playbin`, with the audio sink chosen here
+//! (PipeWire, PulseAudio, or a clocked fakesink in tests).
+//!
+//! Uncompressed WAV is also played on a small `filesrc ! rawaudioparse`
+//! pipeline when the `wavparse` element is not installed. The UI asks for
+//! position on a timer; this type does not touch SQLite.
+
+use crate::playback;
+use gst::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+pub enum SinkPref {
+    /// pipewiresink, then pulsesink, then autoaudiosink, then fakesink.
+    Auto,
+    /// Clocked fakesink, for tests and headless runs.
+    Fake,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Eos,
+    Error(String),
+    Duration(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    None,
+    Play,
+    Pcm,
+}
+
+struct PcmEngine {
+    pipeline: gst::Pipeline,
+    /// Removes the bus watch when the pipeline is dropped.
+    _watch: gst::bus::BusWatchGuard,
+    duration_ms: i64,
+    raw: PathBuf,
+}
+
+impl Drop for PcmEngine {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = std::fs::remove_file(&self.raw);
+    }
+}
+
+pub struct Player {
+    playbin: gst::Element,
+    /// Keeps playbin's bus watch alive for the life of the player.
+    _watch: gst::bus::BusWatchGuard,
+    pcm: RefCell<Option<PcmEngine>>,
+    tx: Sender<Event>,
+    rx: RefCell<Receiver<Event>>,
+    mode: Cell<Mode>,
+    playing: Cell<bool>,
+    position: Cell<i64>,
+    duration: Cell<i64>,
+    rate: Cell<f64>,
+    pending_seek: Cell<Option<i64>>,
+    sink: SinkPref,
+}
+
+impl Player {
+    pub fn new(sink: SinkPref) -> Result<Self, String> {
+        gst::init().map_err(|e| e.to_string())?;
+        let playbin = gst::ElementFactory::make("playbin")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let video = fake_sink(false)?;
+        playbin.set_property("video-sink", &video);
+        let audio = make_sink(&sink)?;
+        playbin.set_property("audio-sink", &audio);
+        let (tx, rx) = mpsc::channel();
+        let tx_watch = tx.clone();
+        let watched = playbin.clone();
+        let watch = playbin
+            .bus()
+            .ok_or("playbin has no bus")?
+            .add_watch(move |_, message| {
+                match message.view() {
+                    gst::MessageView::Eos(..) => {
+                        let _ = tx_watch.send(Event::Eos);
+                    }
+                    gst::MessageView::Error(error) => {
+                        let _ = tx_watch.send(Event::Error(error.error().to_string()));
+                    }
+                    gst::MessageView::DurationChanged(_) | gst::MessageView::AsyncDone(_) => {
+                        if let Some(duration) = watched.query_duration::<gst::ClockTime>() {
+                            let _ = tx_watch.send(Event::Duration(duration.mseconds() as i64));
+                        }
+                    }
+                    _ => {}
+                }
+                gst::glib::ControlFlow::Continue
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            playbin,
+            _watch: watch,
+            pcm: RefCell::new(None),
+            tx,
+            rx: RefCell::new(rx),
+            mode: Cell::new(Mode::None),
+            playing: Cell::new(false),
+            position: Cell::new(0),
+            duration: Cell::new(-1),
+            rate: Cell::new(1.0),
+            pending_seek: Cell::new(None),
+            sink,
+        })
+    }
+
+    pub fn open(&self, uri: &str) -> Result<(), String> {
+        self.stop();
+        self.duration.set(-1);
+        self.position.set(0);
+        if let Some(path) = file_path_from_uri(uri) {
+            if path.extension().and_then(|e| e.to_str()) == Some("wav")
+                && gst::ElementFactory::find("wavparse").is_none()
+            {
+                let wav = read_wav(&path)?;
+                self.start_pcm(wav)?;
+                return Ok(());
+            }
+        }
+        self.mode.set(Mode::Play);
+        self.playbin.set_property("uri", uri);
+        self.playbin
+            .set_state(gst::State::Paused)
+            .map_err(|e| e.to_string())?;
+        self.playing.set(false);
+        Ok(())
+    }
+
+    pub fn play(&self) {
+        match self.mode.get() {
+            Mode::Play => {
+                let _ = self.playbin.set_state(gst::State::Playing);
+            }
+            Mode::Pcm => {
+                if let Some(pcm) = self.pcm.borrow().as_ref() {
+                    let _ = pcm.pipeline.set_state(gst::State::Playing);
+                }
+            }
+            Mode::None => return,
+        }
+        self.playing.set(true);
+    }
+
+    pub fn pause(&self) {
+        match self.mode.get() {
+            Mode::Play => {
+                let _ = self.playbin.set_state(gst::State::Paused);
+            }
+            Mode::Pcm => {
+                if let Some(pcm) = self.pcm.borrow().as_ref() {
+                    let _ = pcm.pipeline.set_state(gst::State::Paused);
+                }
+            }
+            Mode::None => return,
+        }
+        self.playing.set(false);
+    }
+
+    pub fn stop(&self) {
+        self.playing.set(false);
+        self.mode.set(Mode::None);
+        self.pending_seek.set(None);
+        let _ = self.playbin.set_state(gst::State::Null);
+        if let Some(pcm) = self.pcm.borrow_mut().take() {
+            let _ = pcm.pipeline.set_state(gst::State::Null);
+        }
+    }
+
+    pub fn seek_ms(&self, ms: i64) {
+        self.pending_seek.set(None);
+        self.seek_now(ms.max(0));
+    }
+
+    /// Seek once the duration is known. Play ignores a seek that arrives
+    /// before the pipeline has prerolled.
+    pub fn queue_seek(&self, ms: i64) {
+        self.pending_seek.set(Some(ms.max(0)));
+        self.apply_pending_seek();
+    }
+
+    pub fn set_rate(&self, rate: f64) {
+        let rate = playback::clamp_speed(rate);
+        self.rate.set(rate);
+        if self.mode.get() == Mode::Play {
+            self.seek_now(self.position.get().max(0));
+        } else if self.mode.get() == Mode::Pcm {
+            let pos = self.position.get().max(0) as u64;
+            if let Some(pcm) = self.pcm.borrow().as_ref() {
+                let _ = pcm.pipeline.seek(
+                    rate,
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    gst::ClockTime::from_mseconds(pos),
+                    gst::SeekType::None,
+                    gst::ClockTime::NONE,
+                );
+            }
+        }
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.5);
+        if self.mode.get() != Mode::Pcm {
+            self.playbin.set_property("volume", volume);
+        }
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.rate.get()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.get()
+    }
+
+    pub fn has_media(&self) -> bool {
+        self.mode.get() != Mode::None
+    }
+
+    pub fn using_pcm(&self) -> bool {
+        self.mode.get() == Mode::Pcm
+    }
+
+    pub fn position_ms(&self) -> i64 {
+        if self.pending_seek.get().is_some() {
+            self.apply_pending_seek();
+            if let Some(still) = self.pending_seek.get() {
+                return still;
+            }
+        }
+        let queried = match self.mode.get() {
+            Mode::Play => self
+                .playbin
+                .query_position::<gst::ClockTime>()
+                .map(|t| t.mseconds() as i64),
+            Mode::Pcm => self.pcm.borrow().as_ref().and_then(|pcm| {
+                pcm.pipeline
+                    .query_position::<gst::ClockTime>()
+                    .map(|t| t.mseconds() as i64)
+            }),
+            Mode::None => None,
+        };
+        if let Some(ms) = queried {
+            self.position.set(ms);
+            ms
+        } else {
+            self.position.get()
+        }
+    }
+
+    pub fn duration_ms(&self) -> Option<i64> {
+        if let Some(pcm) = self.pcm.borrow().as_ref() {
+            return Some(pcm.duration_ms);
+        }
+        if self.mode.get() == Mode::Play {
+            if let Some(t) = self.playbin.query_duration::<gst::ClockTime>() {
+                let ms = t.mseconds() as i64;
+                self.duration.set(ms);
+                return Some(ms);
+            }
+        }
+        let cached = self.duration.get();
+        if cached >= 0 { Some(cached) } else { None }
+    }
+
+    pub fn poll(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.rx.borrow_mut().try_recv() {
+            if let Event::Duration(ms) = &event {
+                self.duration.set(*ms);
+            }
+            events.push(event);
+        }
+        if self.duration.get() < 0 {
+            if let Some(ms) = self
+                .playbin
+                .query_duration::<gst::ClockTime>()
+                .map(|t| t.mseconds() as i64)
+            {
+                self.duration.set(ms);
+            }
+        }
+        self.apply_pending_seek();
+        events
+    }
+
+    pub fn wait_until(&self, mut pred: impl FnMut(&Self) -> bool, timeout: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < timeout {
+            let _ = self.poll();
+            if pred(self) {
+                return true;
+            }
+            while gst::glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn apply_pending_seek(&self) {
+        let Some(ms) = self.pending_seek.get() else {
+            return;
+        };
+        let ready = match self.mode.get() {
+            Mode::Pcm => self.pcm.borrow().is_some(),
+            Mode::Play => {
+                self.playbin.query_duration::<gst::ClockTime>().is_some()
+                    || self.duration.get() >= 0
+            }
+            Mode::None => false,
+        };
+        if ready {
+            self.pending_seek.set(None);
+            self.seek_now(ms);
+        }
+    }
+
+    fn seek_now(&self, ms: i64) {
+        let ms = ms.max(0);
+        self.position.set(ms);
+        let clock = gst::ClockTime::from_mseconds(ms as u64);
+        match self.mode.get() {
+            Mode::Play => {
+                let _ = self.playbin.seek(
+                    self.rate.get(),
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    clock,
+                    gst::SeekType::None,
+                    gst::ClockTime::NONE,
+                );
+            }
+            Mode::Pcm => {
+                if let Some(pcm) = self.pcm.borrow().as_ref() {
+                    let _ = pcm
+                        .pipeline
+                        .seek_simple(gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, clock);
+                }
+            }
+            Mode::None => {}
+        }
+    }
+
+    fn start_pcm(&self, wav: WavPcm) -> Result<(), String> {
+        let raw = write_raw(&wav.data)?;
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("filesrc")
+            .property("location", raw.to_string_lossy().to_string())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let parse = gst::ElementFactory::make("rawaudioparse")
+            .build()
+            .map_err(|e| e.to_string())?;
+        parse.set_property_from_str("pcm-format", "s16le");
+        parse.set_property("sample-rate", wav.rate);
+        parse.set_property("num-channels", wav.channels);
+        let convert = gst::ElementFactory::make("audioconvert")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resample = gst::ElementFactory::make("audioresample")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let sink = make_sink(&self.sink)?;
+        pipeline
+            .add_many([&src, &parse, &convert, &resample, &sink])
+            .map_err(|e| e.to_string())?;
+        gst::Element::link_many([&src, &parse, &convert, &resample, &sink])
+            .map_err(|e| e.to_string())?;
+        let tx = self.tx.clone();
+        let watch = pipeline
+            .bus()
+            .ok_or("pcm pipeline has no bus")?
+            .add_watch(move |_, message| {
+                match message.view() {
+                    gst::MessageView::Eos(..) => {
+                        let _ = tx.send(Event::Eos);
+                    }
+                    gst::MessageView::Error(error) => {
+                        let _ = tx.send(Event::Error(error.error().to_string()));
+                    }
+                    _ => {}
+                }
+                gst::glib::ControlFlow::Continue
+            })
+            .map_err(|e| e.to_string())?;
+        pipeline
+            .set_state(gst::State::Paused)
+            .map_err(|e| e.to_string())?;
+        let _ = pipeline.state(gst::ClockTime::from_seconds(2));
+        let bytes_per_frame = (2 * wav.channels).max(1) as usize;
+        let frames = wav.data.len() / bytes_per_frame;
+        let duration_ms = frames as i64 * 1000 / i64::from(wav.rate.max(1));
+        self.duration.set(duration_ms);
+        *self.pcm.borrow_mut() = Some(PcmEngine {
+            pipeline,
+            _watch: watch,
+            duration_ms,
+            raw,
+        });
+        self.mode.set(Mode::Pcm);
+        self.playing.set(false);
+        Ok(())
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn make_sink(pref: &SinkPref) -> Result<gst::Element, String> {
+    match pref {
+        SinkPref::Fake => fake_sink(true),
+        SinkPref::Auto => {
+            for name in ["pipewiresink", "pulsesink", "autoaudiosink"] {
+                if let Ok(element) = gst::ElementFactory::make(name).build() {
+                    return Ok(element);
+                }
+            }
+            fake_sink(true)
+        }
+    }
+}
+
+fn fake_sink(sync: bool) -> Result<gst::Element, String> {
+    let sink = gst::ElementFactory::make("fakesink")
+        .build()
+        .map_err(|e| e.to_string())?;
+    sink.set_property("sync", sync);
+    Ok(sink)
+}
+
+struct WavPcm {
+    rate: i32,
+    channels: i32,
+    data: Vec<u8>,
+}
+
+fn read_wav(path: &Path) -> Result<WavPcm, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err("not a PCM wav".into());
+    }
+    let mut offset = 12usize;
+    let mut rate = 0i32;
+    let mut channels = 0i32;
+    let mut bits = 0i32;
+    let mut format = 0i32;
+    let mut pcm = None;
+    while offset + 8 <= data.len() {
+        let id = &data[offset..offset + 4];
+        let size =
+            u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        let body = offset + 8;
+        if body > data.len() {
+            break;
+        }
+        let body_end = body.saturating_add(size).min(data.len());
+        if id == b"fmt " && body + 16 <= data.len() {
+            format = i32::from(u16::from_le_bytes([data[body], data[body + 1]]));
+            channels = i32::from(u16::from_le_bytes([data[body + 2], data[body + 3]]));
+            rate = u32::from_le_bytes(data[body + 4..body + 8].try_into().unwrap_or([0; 4])) as i32;
+            bits = i32::from(u16::from_le_bytes([data[body + 14], data[body + 15]]));
+        } else if id == b"data" {
+            pcm = Some(data[body..body_end].to_vec());
+        }
+        offset = body_end + (size % 2);
+    }
+    if format != 1 || bits != 16 || rate <= 0 || channels <= 0 {
+        return Err("need 16-bit PCM wav when wavparse is not installed".into());
+    }
+    Ok(WavPcm {
+        rate,
+        channels,
+        data: pcm.ok_or("wav has no data chunk")?,
+    })
+}
+
+fn write_raw(pcm: &[u8]) -> Result<PathBuf, String> {
+    let path = std::env::temp_dir().join(format!(
+        "podcast-gtk-{}-{}.raw",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&path, pcm).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn file_path_from_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = percent_decode(path);
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::file_uri;
+    use crate::store::Store;
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[test]
+    fn local_wav_seeks_and_the_position_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("podcast-gtk-play-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 8_000, 3);
+        let player = Player::new(SinkPref::Fake).expect("player");
+        player.open(&file_uri(&wav)).expect("open");
+        assert!(
+            player.wait_until(
+                |p| p.duration_ms().unwrap_or(0) > 2_000,
+                Duration::from_secs(12)
+            ),
+            "duration never arrived, pcm={}",
+            player.using_pcm()
+        );
+        player.seek_ms(1_500);
+        assert!(
+            player.wait_until(
+                |p| {
+                    let pos = p.position_ms();
+                    (1_000..2_200).contains(&pos)
+                },
+                Duration::from_secs(8)
+            ),
+            "seek landed at {} ms",
+            player.position_ms()
+        );
+        player.play();
+        let before = player.position_ms();
+        assert!(player.wait_until(|p| p.position_ms() > before + 200, Duration::from_secs(8)));
+        player.pause();
+        let saved = player.position_ms();
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe("https://example.com/tone.xml", "Tone")
+            .unwrap();
+        let feed = crate::model::ParsedFeed {
+            title: "Tone".into(),
+            description: String::new(),
+            site_url: String::new(),
+            image_url: String::new(),
+            author: String::new(),
+            episodes: vec![crate::model::ParsedEpisode {
+                guid: "tone".into(),
+                title: "Tone".into(),
+                description: String::new(),
+                audio_url: file_uri(&wav),
+                mime: "audio/wav".into(),
+                duration_ms: player.duration_ms(),
+                published: 0,
+                image_url: String::new(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            }],
+        };
+        store.apply_feed(show, &feed).unwrap();
+        let episode = store.episodes_for_show(show).unwrap().remove(0);
+        store.save_position(episode.id, saved, false, 1.0).unwrap();
+        drop(player);
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let now = store.now_playing().unwrap();
+        assert_eq!(now.episode_id, Some(episode.id));
+        assert!((now.position_ms - saved).abs() < 50);
+        let again = Player::new(SinkPref::Fake).expect("reopen");
+        again.open(&file_uri(&wav)).expect("reopen file");
+        again.queue_seek(now.position_ms);
+        assert!(
+            again.wait_until(
+                |p| (p.position_ms() - now.position_ms).abs() < 500,
+                Duration::from_secs(8)
+            ),
+            "restored {} vs {}",
+            again.position_ms(),
+            now.position_ms
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_tone(path: &Path, rate: u32, seconds: u32) {
+        let frames = rate * seconds;
+        let data_len = frames * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&rate.to_le_bytes());
+        bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames {
+            let sample =
+                ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 8_000.0) as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+}

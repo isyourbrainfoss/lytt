@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0">
+  <head>
+    <title>Podcasts</title>
+  </head>
+  <body>
+    <outline text="Subscriptions">
+      <outline text="Morning News" title="Morning News" type="rss" xmlUrl="https://example.com/news.xml" htmlUrl="https://example.com/news"/>
+      <outline text="Long Stories" type="rss" xmlUrl="https://example.org/stories.xml" htmlUrl="https://example.org/stories"/>
+    </outline>
+    <outline text="Tech" title="Tech" type="rss" xmlUrl="https://feeds.example.net/tech.xml"/>
+  </body>
+</opml>

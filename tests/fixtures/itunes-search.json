@@ -1,0 +1,29 @@
+{
+  "resultCount": 3,
+  "results": [
+    {
+      "wrapperType": "track",
+      "kind": "podcast",
+      "collectionName": "Example Radio",
+      "artistName": "Ada Lovelace",
+      "feedUrl": "https://example.com/news.xml",
+      "artworkUrl600": "https://example.com/art-600.jpg",
+      "artworkUrl100": "https://example.com/art-100.jpg"
+    },
+    {
+      "wrapperType": "track",
+      "kind": "podcast-episode",
+      "collectionName": "Example Radio",
+      "trackName": "Pilot",
+      "feedUrl": "https://example.com/should-not-appear"
+    },
+    {
+      "wrapperType": "track",
+      "kind": "podcast",
+      "collectionName": "Atom Cast",
+      "artistName": "Nils",
+      "feedUrl": "https://example.org/atom.xml",
+      "artworkUrl100": "https://example.org/art-100.jpg"
+    }
+  ]
+}

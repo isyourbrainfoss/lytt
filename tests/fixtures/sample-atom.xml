@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <title>Atom Cast</title>
+  <link rel="alternate" href="https://example.org/atom"/>
+  <author><name>Nils</name></author>
+  <entry>
+    <title>Atoms</title>
+    <id>tag:example.org,2026:atoms</id>
+    <published>2026-11-01T09:30:00Z</published>
+    <itunes:duration>1:05</itunes:duration>
+    <link rel="enclosure" type="audio/mp4" href="https://cdn.example.org/atoms.m4a"/>
+    <summary>A single atom entry.</summary>
+  </entry>
+</feed>
