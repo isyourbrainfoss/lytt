@@ -30,6 +30,19 @@ list.boxed-list > row.episode-playing .playing-mark {
   background-color: @accent_bg_color;
 }
 
+.episode-row {
+  padding: 4px 4px 4px 8px;
+  border-bottom: 1px solid alpha(@borders, 0.5);
+}
+
+.episode-row.episode-playing {
+  background-color: alpha(@accent_bg_color, 0.08);
+}
+
+.episode-row.episode-playing .playing-mark {
+  background-color: @accent_bg_color;
+}
+
 .player-bar {
   background-color: @headerbar_bg_color;
 }

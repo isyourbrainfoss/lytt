@@ -17,7 +17,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
-const MEMORY_CAP: usize = 36;
+/// Shared textures for the rows on screen plus a few screens of scrolling.
+/// 96 px thumbnails are small; keeping more of them avoids decoding the same
+/// cover again every time a row is recycled.
+const MEMORY_CAP: usize = 128;
 
 pub struct CoverSlot {
     pub root: gtk::Widget,
@@ -281,7 +284,15 @@ impl ArtBoard {
             clear_cover(picture, placeholder);
             return None;
         };
-        picture.set_widget_name(&mark(edge, url));
+        let expected = mark(edge, url);
+        // A recycled row bound to the same cover already has the texture.
+        if picture.widget_name() == expected && picture.paintable().is_some() {
+            placeholder.set_visible(false);
+            return picture
+                .paintable()
+                .and_then(|paintable| paintable.downcast::<Texture>().ok());
+        }
+        picture.set_widget_name(&expected);
         if let Some(texture) = self.memory.borrow_mut().touch(url, edge) {
             apply_cover(picture, placeholder, &texture);
             return Some(texture);

@@ -7,7 +7,7 @@ use gtk::{gio, glib};
 use lytt::art;
 use lytt::chapters;
 use lytt::inhibit::Inhibit;
-use lytt::model::{self, Episode, ItunesHit, Show, ShowPageState, show_page_state};
+use lytt::model::{self, Episode, EpisodeRef, ItunesHit, Show, ShowPageState, show_page_state};
 use lytt::mpris::{self, Cmd};
 use lytt::net;
 use lytt::opml;
@@ -57,8 +57,6 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// Newest unplayed rows built at once. Further rows are a "Show more" action.
-const NEW_LIST_PAGE: i64 = 200;
 /// How long a play may take to reach PLAYING before it counts as failed.
 /// Buffering streams are exempt; this catches a pipeline that never starts.
 const PLAY_START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -75,7 +73,6 @@ const VIEW_DOWNLOADS: u8 = 1 << 4;
 enum RowKind {
     Library,
     Queue,
-    Downloads,
 }
 
 enum Work {
@@ -109,12 +106,10 @@ struct DetailsPage {
 /// finishes refreshing.
 struct ShowPage {
     id: i64,
-    list: gtk::ListBox,
+    board: crate::episode_list::EpisodeBoard,
     status: adw::StatusPage,
     refresh: gtk::Button,
     page: adw::NavigationPage,
-    /// Rows built so far. Big shows have close to a thousand episodes.
-    limit: Cell<usize>,
 }
 
 struct PendingArt {
@@ -195,11 +190,11 @@ pub struct Window {
     stack: gtk::Stack,
     content_title: gtk::Label,
     sidebar: gtk::ListBox,
-    continue_list: gtk::ListBox,
+    continue_list: crate::episode_list::EpisodeBoard,
     queue_list: gtk::ListBox,
-    new_list: gtk::ListBox,
+    new_list: crate::episode_list::EpisodeBoard,
     shows_list: gtk::ListBox,
-    downloads_list: gtk::ListBox,
+    downloads_list: crate::episode_list::EpisodeBoard,
     bar_title: gtk::Label,
     bar_sub: gtk::Label,
     bar_play: gtk::Button,
@@ -251,7 +246,9 @@ pub struct Window {
     paint_armed: Cell<bool>,
     views_filled: Cell<u8>,
     views_dirty: Cell<u8>,
-    new_limit: Cell<i64>,
+    /// Virtual lists whose fill is already waiting on an idle. A second visit
+    /// before that idle runs must not schedule another query.
+    fills_queued: Cell<u8>,
     deferred_art: RefCell<Vec<PendingArt>>,
     show_page: RefCell<Option<ShowPage>>,
     details: RefCell<Option<DetailsPage>>,
@@ -336,16 +333,16 @@ impl Window {
         header.pack_start(&add_btn);
 
         let stack = gtk::Stack::new();
-        let continue_list = episode_list();
+        let continue_list = crate::episode_list::EpisodeBoard::new(VIEWS[0].3);
         let queue_list = episode_list();
-        let new_list = episode_list();
+        let new_list = crate::episode_list::EpisodeBoard::new(VIEWS[2].3);
         let shows_list = episode_list();
-        let downloads_list = episode_list();
-        stack.add_named(&view_pane(&continue_list, VIEWS[0].3), Some("continue"));
+        let downloads_list = crate::episode_list::EpisodeBoard::new(VIEWS[4].3);
+        stack.add_named(&continue_list.stack(), Some("continue"));
         stack.add_named(&view_pane(&queue_list, VIEWS[1].3), Some("queue"));
-        stack.add_named(&view_pane(&new_list, VIEWS[2].3), Some("new"));
+        stack.add_named(&new_list.stack(), Some("new"));
         stack.add_named(&view_pane(&shows_list, VIEWS[3].3), Some("shows"));
-        stack.add_named(&view_pane(&downloads_list, VIEWS[4].3), Some("downloads"));
+        stack.add_named(&downloads_list.stack(), Some("downloads"));
         stack.set_visible_child_name("continue");
 
         let content_toolbar = adw::ToolbarView::new();
@@ -471,7 +468,7 @@ impl Window {
             paint_armed: Cell::new(false),
             views_filled: Cell::new(0),
             views_dirty: Cell::new(0),
-            new_limit: Cell::new(NEW_LIST_PAGE),
+            fills_queued: Cell::new(0),
             deferred_art: RefCell::new(Vec::new()),
             show_page: RefCell::new(None),
             details: RefCell::new(None),
@@ -482,6 +479,9 @@ impl Window {
             in_show_view: Cell::new(false),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
+        this.bind_virtual(&this.continue_list);
+        this.bind_virtual(&this.new_list);
+        this.bind_virtual(&this.downloads_list);
         this.wire(refresh_btn, add_btn);
         this.reload_lists();
         this.refresh_skip_labels();
@@ -587,7 +587,7 @@ impl Window {
             self.show_saved_episode(true);
             // Left behind when the app quit before an Undo toast closed.
             // Only with a readable library, or everything would look orphaned.
-            if let Ok(downloads) = self.store.downloads() {
+            if let Ok(downloads) = self.store.downloads_refs() {
                 let keep: HashSet<std::path::PathBuf> = downloads
                     .into_iter()
                     .filter_map(|episode| episode.local_path.map(Into::into))
@@ -732,25 +732,7 @@ impl Window {
     }
 
     fn bench_show_more(&self) {
-        let mut index = 0;
-        while let Some(row) = self.new_list.row_at_index(index) {
-            if row.widget_name() == "show-more" {
-                row.activate();
-                return;
-            }
-            index += 1;
-        }
-        let open = self.show_page.borrow();
-        if let Some(page) = open.as_ref() {
-            let mut index = 0;
-            while let Some(row) = page.list.row_at_index(index) {
-                if row.widget_name() == "show-more" {
-                    row.activate();
-                    return;
-                }
-                index += 1;
-            }
-        }
+        // Episode lists are virtualized, so there is no "Show more" row.
         eprintln!("trace: show-more absent");
     }
 
@@ -1119,10 +1101,7 @@ impl Window {
         let this = self.rc();
         add_btn.connect_clicked(move |_| this.present_subscribe());
 
-        self.bind_list(&self.continue_list, RowKind::Library);
-        self.bind_list(&self.queue_list, RowKind::Queue);
-        self.bind_list(&self.new_list, RowKind::Library);
-        self.bind_list(&self.downloads_list, RowKind::Downloads);
+        self.bind_list(&self.queue_list);
         let this = self.rc();
         self.shows_list.connect_row_activated(move |_, row| {
             if let Some(id) = row
@@ -1320,6 +1299,35 @@ impl Window {
     }
 
     fn install_signals(&self) {
+        let this = self.rc();
+        let trace_win = self.win.clone();
+        self.nav.connect_popped(move |_, page| {
+            let label = match page.tag().as_deref() {
+                Some("episode") => "back-episode",
+                Some("show") => "back-show",
+                _ => return,
+            };
+            let _trace = if this.first_frame_seen.get() {
+                Some(crate::interact::FrameTrace::start(&trace_win, label))
+            } else {
+                None
+            };
+            match page.tag().as_deref() {
+                Some("episode") => {
+                    let mut open = this.details.borrow_mut();
+                    if open.as_ref().is_some_and(|details| details.page == *page) {
+                        *open = None;
+                    }
+                }
+                Some("show") => {
+                    let mut open = this.show_page.borrow_mut();
+                    if open.as_ref().is_some_and(|show| show.page == *page) {
+                        *open = None;
+                    }
+                }
+                _ => {}
+            }
+        });
         for signal in [libc_sigint(), libc_sigterm()] {
             let weak = Rc::downgrade(&self.rc());
             // The returned id does not disarm the handler when dropped.
@@ -1387,66 +1395,194 @@ impl Window {
         };
         let filled = self.views_filled.get();
         let dirty = self.views_dirty.get();
-        if filled & bit == 0 || dirty & bit != 0 {
-            self.fill_view(bit);
-            self.views_filled.set(filled | bit);
-            self.views_dirty.set(dirty & !bit);
+        if filled & bit != 0 && dirty & bit == 0 {
+            return;
         }
+        // Continue, New, and Downloads can be thousands of rows. Paint the
+        // empty viewport first, then query. Queue and Shows stay synchronous:
+        // they are short, and Queue still rebuilds a ListBox.
+        let defer = self.first_frame_seen.get()
+            && !self.capture.get()
+            && matches!(bit, VIEW_CONTINUE | VIEW_NEW | VIEW_DOWNLOADS);
+        if defer {
+            if self.fills_queued.get() & bit != 0 {
+                return;
+            }
+            self.fills_queued.set(self.fills_queued.get() | bit);
+            let this = self.rc();
+            // After the shell's paint, not on an idle: a default idle runs
+            // before the next vsync, so it would be part of that first frame.
+            crate::interact::after_next_paint(&self.win, move || {
+                this.fills_queued.set(this.fills_queued.get() & !bit);
+                let _trace = crate::interact::FrameTrace::start(&this.win, fill_trace_label(bit));
+                this.fill_view(bit);
+                this.views_filled.set(this.views_filled.get() | bit);
+                this.views_dirty.set(this.views_dirty.get() & !bit);
+            });
+            return;
+        }
+        self.fill_view(bit);
+        self.views_filled.set(filled | bit);
+        self.views_dirty.set(dirty & !bit);
     }
 
     fn fill_view(&self, bit: u8) {
         match bit {
-            VIEW_CONTINUE => self.fill_episode_list(
-                &self.continue_list,
-                &self.store.continue_list().unwrap_or_default(),
-                RowKind::Library,
-            ),
+            VIEW_CONTINUE => {
+                let rows = self.store.continue_list_refs().unwrap_or_default();
+                self.continue_list.set_episodes(rows);
+            }
             VIEW_QUEUE => self.fill_episode_list(
                 &self.queue_list,
                 &self.store.queue().unwrap_or_default(),
                 RowKind::Queue,
             ),
-            VIEW_NEW => self.fill_new(),
+            VIEW_NEW => {
+                let rows = self.store.new_list_refs().unwrap_or_default();
+                self.new_list.set_episodes(rows);
+            }
             VIEW_SHOWS => self.fill_shows(),
-            VIEW_DOWNLOADS => self.fill_episode_list(
-                &self.downloads_list,
-                &self.store.downloads().unwrap_or_default(),
-                RowKind::Downloads,
-            ),
+            VIEW_DOWNLOADS => {
+                let rows = self.store.downloads_refs().unwrap_or_default();
+                self.downloads_list.set_episodes(rows);
+            }
             _ => {}
         }
     }
 
-    fn fill_new(&self) {
-        let limit = self.new_limit.get().max(0);
-        let (episodes, more) = self
-            .store
-            .new_list_limited(limit)
-            .unwrap_or_else(|_| (Vec::new(), false));
-        self.fill_episode_list(&self.new_list, &episodes, RowKind::Library);
-        if more {
-            self.new_list.append(&show_more_row());
-            set_empty(&self.new_list, false);
-        }
-    }
-
-    fn bind_list(&self, list: &gtk::ListBox, kind: RowKind) {
+    fn bind_list(&self, list: &gtk::ListBox) {
         let this = self.rc();
         list.connect_row_activated(move |_, row| {
-            let name = row.widget_name();
-            if name == "show-more" {
-                let _trace = crate::interact::FrameTrace::start(&this.win, "show-more");
-                this.new_limit
-                    .set(this.new_limit.get().saturating_add(NEW_LIST_PAGE));
-                this.fill_new();
-                return;
-            }
-            // Tapping a row opens its details; the play button plays.
-            let _ = kind;
-            if let Ok(id) = name.parse::<i64>() {
+            if let Ok(id) = row.widget_name().parse::<i64>() {
                 this.open_episode(id);
             }
         });
+    }
+
+    /// Row factory for one recycled episode list. The board builds a screen
+    /// of rows once and asks us to rebind them as the user scrolls.
+    fn bind_virtual(&self, board: &crate::episode_list::EpisodeBoard) {
+        let this = self.rc();
+        board.connect_rows(
+            move || this.setup_virtual_row(),
+            {
+                let this = self.rc();
+                move |row, episode| this.bind_virtual_row(row, episode)
+            },
+            {
+                let this = self.rc();
+                move |row| this.unbind_virtual_row(row)
+            },
+        );
+        let this = self.rc();
+        board.connect_activate(move |id| this.open_episode(id));
+    }
+
+    fn setup_virtual_row(&self) -> gtk::Widget {
+        let parts = virtual_row_parts();
+        let this = self.rc();
+        parts.play.connect_clicked(move |button| {
+            let Some(id) = row_episode_id(button.upcast_ref()) else {
+                return;
+            };
+            this.play_id(id, false, true);
+        });
+        let this = self.rc();
+        parts.menu.connect_clicked(move |button| {
+            let Some(id) = row_episode_id(button.upcast_ref()) else {
+                return;
+            };
+            let Some(episode) = this.episode_on_screen(id) else {
+                return;
+            };
+            let actions = this.episode_actions(&episode, RowKind::Library);
+            popup_menu(button, Rc::new(actions));
+        });
+        let text_click = self.row_open_gesture();
+        parts.text.add_controller(text_click);
+        let cover_click = self.row_open_gesture();
+        parts.cover.add_controller(cover_click);
+        parts.root.upcast()
+    }
+
+    /// Open the episode when the title or the cover is clicked, but not when
+    /// the pointer moved far enough to be a scroll.
+    fn row_open_gesture(&self) -> gtk::GestureClick {
+        let click = gtk::GestureClick::new();
+        let origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+        let pressed = origin.clone();
+        click.connect_pressed(move |_, _, x, y| {
+            pressed.set((x, y));
+        });
+        let this = self.rc();
+        click.connect_released(move |gesture, n, x, y| {
+            if n != 1 {
+                return;
+            }
+            let (ox, oy) = origin.get();
+            if (x - ox).abs() > 8.0 || (y - oy).abs() > 8.0 {
+                return;
+            }
+            let Some(widget) = gesture.widget() else {
+                return;
+            };
+            let Some(id) = row_episode_id(&widget) else {
+                return;
+            };
+            this.open_episode(id);
+        });
+        click
+    }
+
+    fn episode_on_screen(&self, id: i64) -> Option<EpisodeRef> {
+        if let Some(page) = self.show_page.borrow().as_ref()
+            && let Some(episode) = page.board.episode_by_id(id)
+        {
+            return Some(episode);
+        }
+        self.continue_list
+            .episode_by_id(id)
+            .or_else(|| self.new_list.episode_by_id(id))
+            .or_else(|| self.downloads_list.episode_by_id(id))
+    }
+
+    fn bind_virtual_row(&self, row: &gtk::Widget, episode: &EpisodeRef) {
+        let Some(parts) = row_parts(row) else {
+            return;
+        };
+        parts.title.set_text(&episode.title);
+        if episode.played {
+            parts.title.add_css_class("dim-label");
+        } else {
+            parts.title.remove_css_class("dim-label");
+        }
+        parts.subtitle.set_text(&episode_subtitle(
+            episode.played,
+            episode.position_ms,
+            episode.duration_ms,
+            episode.published,
+            &episode.show_title,
+        ));
+        parts
+            .downloaded
+            .set_visible(has_local_file(episode.local_path.as_deref()));
+        parts.played.set_visible(episode.played);
+        let playing = self.play.borrow().episode.as_ref().map(|item| item.id) == Some(episode.id);
+        if playing {
+            parts.root.add_css_class("episode-playing");
+        } else {
+            parts.root.remove_css_class("episode-playing");
+        }
+        let url = art::choose_art_url(&episode.image_url, &episode.show_image_url);
+        self.art
+            .request(&parts.picture, &parts.placeholder, url, art::THUMB_PX);
+    }
+
+    fn unbind_virtual_row(&self, row: &gtk::Widget) {
+        let Some(parts) = row_parts(row) else {
+            return;
+        };
+        parts.root.remove_css_class("episode-playing");
     }
 
     fn reload_lists(&self) {
@@ -1526,7 +1662,7 @@ impl Window {
             title.add_css_class("dim-label");
         }
         let meta = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        if has_local_file(episode) {
+        if has_local_file(episode.local_path.as_deref()) {
             let saved = gtk::Image::from_icon_name("folder-download-symbolic");
             saved.set_pixel_size(12);
             saved.add_css_class("dim-label");
@@ -1541,7 +1677,13 @@ impl Window {
             meta.append(&done);
         }
         // Time first, so it survives the ellipsis at 360 px.
-        let subtitle = gtk::Label::new(Some(&episode_subtitle(episode)));
+        let subtitle = gtk::Label::new(Some(&episode_subtitle(
+            episode.played,
+            episode.position_ms,
+            episode.duration_ms,
+            episode.published,
+            &episode.show_title,
+        )));
         subtitle.add_css_class("dim-label");
         subtitle.add_css_class("caption");
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1559,13 +1701,15 @@ impl Window {
         let from_queue = kind == RowKind::Queue;
         play.connect_clicked(move |_| this.play_id(id, from_queue, true));
         outer.append(&play);
-        outer.append(&row_menu(self.episode_actions(episode, kind)));
+        outer.append(&row_menu(
+            self.episode_actions(&EpisodeRef::from_episode(episode), kind),
+        ));
         row.set_child(Some(&outer));
         row
     }
 
     /// Everything a row's menu offers, also used by the details page.
-    fn episode_actions(&self, episode: &Episode, kind: RowKind) -> Vec<RowAction<'static>> {
+    fn episode_actions(&self, episode: &EpisodeRef, kind: RowKind) -> Vec<RowAction<'static>> {
         let id = episode.id;
         let mut actions: Vec<RowAction<'static>> = Vec::new();
         let this = self.rc();
@@ -1598,7 +1742,7 @@ impl Window {
                     }),
                 ));
             }
-            RowKind::Library | RowKind::Downloads => {
+            RowKind::Library => {
                 let this = self.rc();
                 actions.push((
                     "list-add-symbolic",
@@ -1613,7 +1757,7 @@ impl Window {
                 ));
             }
         }
-        if has_local_file(episode) {
+        if has_local_file(episode.local_path.as_deref()) {
             let this = self.rc();
             actions.push((
                 "user-trash-symbolic",
@@ -1751,15 +1895,8 @@ impl Window {
         } else {
             None
         };
-        let Ok(Some(episode)) = self.store.episode(id) else {
+        if !self.store.episode_exists(id).unwrap_or(false) {
             return;
-        };
-        if self.store.chapters(id).unwrap_or_default().is_empty() {
-            if !episode.chapters_url.is_empty() {
-                self.fetch_remote_chapters(id, episode.chapters_url.clone());
-            } else {
-                self.attach_local_chapters(&episode);
-            }
         }
         let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
         body.set_margin_top(12);
@@ -1783,17 +1920,8 @@ impl Window {
             .child(&toolbar)
             .build();
         let this = self.rc();
-        let trace_win = self.win.clone();
         page.connect_hidden(move |hidden| {
             let leaving = hidden.parent().is_none();
-            let _trace = if leaving {
-                Some(crate::interact::FrameTrace::start(
-                    &trace_win,
-                    "back-episode",
-                ))
-            } else {
-                None
-            };
             let mut open = this.details.borrow_mut();
             if open.as_ref().map(|d| &d.page) == Some(hidden) && leaving {
                 *open = None;
@@ -1807,11 +1935,37 @@ impl Window {
             play: RefCell::new(None),
             resumable: Cell::new(false),
         });
-        self.fill_details();
         if self.nav.visible_page().and_then(|p| p.tag()).as_deref() == Some("episode") {
             self.nav.pop();
         }
         self.nav.push(&page);
+        let this = self.rc();
+        if self.first_frame_seen.get() {
+            crate::interact::after_next_paint(&self.win, move || {
+                let _fill = crate::interact::FrameTrace::start(&this.win, "open-episode-fill");
+                this.load_open_episode();
+            });
+        } else {
+            self.load_open_episode();
+        }
+    }
+
+    /// Show notes and chapters, after the details page is already on screen.
+    fn load_open_episode(&self) {
+        let Some(id) = self.details.borrow().as_ref().map(|page| page.id) else {
+            return;
+        };
+        let Ok(Some(episode)) = self.store.episode(id) else {
+            return;
+        };
+        if self.store.chapters(id).unwrap_or_default().is_empty() {
+            if !episode.chapters_url.is_empty() {
+                self.fetch_remote_chapters(id, episode.chapters_url.clone());
+            } else {
+                self.attach_local_chapters(&episode);
+            }
+        }
+        self.fill_details();
     }
 
     /// Keep the details page's play pill in step with playback.
@@ -1911,7 +2065,7 @@ impl Window {
         if episode.played {
             facts.push("Played".into());
         }
-        if has_local_file(&episode) {
+        if has_local_file(episode.local_path.as_deref()) {
             facts.push("Downloaded".into());
         } else if self.downloading.borrow().contains(&id) {
             facts.push("Downloading…".into());
@@ -1958,7 +2112,7 @@ impl Window {
         actions.set_max_children_per_line(4);
         actions.set_homogeneous(false);
         for (icon, text, act) in self
-            .episode_actions(&episode, RowKind::Library)
+            .episode_actions(&EpisodeRef::from_episode(&episode), RowKind::Library)
             .into_iter()
             .skip(1)
         {
@@ -2565,7 +2719,7 @@ impl Window {
             }
             return;
         }
-        if has_local_file(&episode) {
+        if has_local_file(episode.local_path.as_deref()) {
             return;
         }
         if !self.downloading.borrow_mut().insert(id) {
@@ -2599,7 +2753,7 @@ impl Window {
         if net::should_keep_stream(
             self.store.keep_streams_enabled(),
             &uri,
-            has_local_file(&episode),
+            has_local_file(episode.local_path.as_deref()),
             in_flight,
         ) {
             self.start_download(episode.id, true);
@@ -2682,12 +2836,10 @@ impl Window {
     }
 
     fn refresh_show_id(&self, id: i64) {
-        let Ok(shows) = self.store.shows() else {
+        let Ok(Some(show)) = self.store.show(id) else {
             return;
         };
-        if let Some(show) = shows.into_iter().find(|show| show.id == id) {
-            self.refresh_show(show.id, show.feed_url, show.title);
-        }
+        self.refresh_show(show.id, show.feed_url, show.title);
     }
 
     fn on_show_refreshed(&self, id: i64, title: &str, result: std::result::Result<usize, String>) {
@@ -2728,20 +2880,17 @@ impl Window {
     }
 
     fn fill_show_page(&self) {
-        let Some((id, list, status, refresh, limit)) =
-            self.show_page.borrow().as_ref().map(|page| {
-                (
-                    page.id,
-                    page.list.clone(),
-                    page.status.clone(),
-                    page.refresh.clone(),
-                    page.limit.get(),
-                )
-            })
-        else {
+        let Some((id, board, status, refresh)) = self.show_page.borrow().as_ref().map(|page| {
+            (
+                page.id,
+                page.board.clone(),
+                page.status.clone(),
+                page.refresh.clone(),
+            )
+        }) else {
             return;
         };
-        let episodes = self.store.episodes_for_show(id);
+        let episodes = self.store.episodes_for_show_list(id);
         let refreshing = self.refreshing.borrow().contains(&id);
         let error = match &episodes {
             Ok(_) => self.refresh_errors.borrow().get(&id).cloned(),
@@ -2753,24 +2902,14 @@ impl Window {
         apply_show_status(&status, &state, &self.rc(), id);
         // Subscribing by URL names the page after the URL until the feed's
         // own title arrives.
-        if let Some(show) = self
-            .store
-            .shows()
-            .ok()
-            .and_then(|shows| shows.into_iter().find(|show| show.id == id))
-        {
+        if let Ok(Some(show)) = self.store.show(id) {
             if let Some(page) = self.show_page.borrow().as_ref() {
                 if !show.title.is_empty() && page.page.title() != show.title {
                     page.page.set_title(&show.title);
                 }
             }
         }
-        let shown = episodes.len().min(limit);
-        self.fill_episode_list(&list, &episodes[..shown], RowKind::Library);
-        if shown < episodes.len() {
-            list.append(&show_more_row());
-            set_empty(&list, false);
-        }
+        board.set_episodes(episodes);
     }
 
     fn subscribe_feed(&self, url: &str, title: &str, image: &str) {
@@ -2806,21 +2945,15 @@ impl Window {
         } else {
             None
         };
-        let Ok(shows) = self.store.shows() else {
+        let Ok(Some(show)) = self.store.show(id) else {
             return;
         };
-        let Some(show) = shows.into_iter().find(|show| show.id == id) else {
+        let board = crate::episode_list::EpisodeBoard::new("This show has no episodes yet.");
+        self.bind_virtual(&board);
+        let pane = board.stack();
+        let Some(status) = board.status() else {
             return;
         };
-        let list = episode_list();
-        let list_for_more = list.clone();
-        // The list must sit inside its Stack before it is filled, or
-        // `set_empty` finds no Stack and the page stays on "Nothing here".
-        let pane = view_pane(&list, "This show has no episodes yet.");
-        let status = pane
-            .child_by_name("empty")
-            .and_downcast::<adw::StatusPage>()
-            .expect("view_pane has a status page");
         let header = adw::HeaderBar::new();
         let refresh = icon_button("view-refresh-symbolic", "Refresh this show");
         header.pack_start(&refresh);
@@ -2849,17 +2982,12 @@ impl Window {
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&pane));
         let page = adw::NavigationPage::new(&toolbar, &show.title);
+        page.set_tag(Some("show"));
         let this = self.rc();
         refresh.connect_clicked(move |_| this.refresh_show_id(show_id));
         let this = self.rc();
-        let trace_win = self.win.clone();
         page.connect_hidden(move |hidden| {
             let leaving = hidden.parent().is_none();
-            let _trace = if leaving {
-                Some(crate::interact::FrameTrace::start(&trace_win, "back-show"))
-            } else {
-                None
-            };
             let mut open = this.show_page.borrow_mut();
             if open.as_ref().map(|p| &p.page) == Some(hidden) && leaving {
                 *open = None;
@@ -2867,27 +2995,25 @@ impl Window {
         });
         *self.show_page.borrow_mut() = Some(ShowPage {
             id: show.id,
-            list,
+            board,
             status,
             refresh,
             page: page.clone(),
-            limit: Cell::new(NEW_LIST_PAGE as usize),
         });
-        let this = self.rc();
-        list_for_more.connect_row_activated(move |_, row| {
-            if row.widget_name() == "show-more" {
-                let _trace = crate::interact::FrameTrace::start(&this.win, "show-more");
-                if let Some(page) = this.show_page.borrow().as_ref() {
-                    page.limit
-                        .set(page.limit.get().saturating_add(NEW_LIST_PAGE as usize));
-                }
-                this.fill_show_page();
-            } else if let Ok(id) = row.widget_name().parse::<i64>() {
-                this.open_episode(id);
-            }
-        });
-        self.fill_show_page();
+        // The shell paints before the episode query. A show opened before the
+        // first frame (none today) still fills immediately so that frame has rows.
         self.nav.push(&page);
+        let this = self.rc();
+        if self.first_frame_seen.get() {
+            // The open-show trace armed its paint callback before this, so
+            // the shell frame is recorded and then this fill runs.
+            crate::interact::after_next_paint(&self.win, move || {
+                let _fill = crate::interact::FrameTrace::start(&this.win, "open-show-fill");
+                this.fill_show_page();
+            });
+        } else {
+            self.fill_show_page();
+        }
     }
 
     fn confirm_unsubscribe(&self, id: i64, title: String) {
@@ -3988,11 +4114,8 @@ struct Bar {
 }
 
 /// A downloaded file that is really on disk.
-fn has_local_file(episode: &Episode) -> bool {
-    episode
-        .local_path
-        .as_deref()
-        .is_some_and(|path| std::path::Path::new(path).is_file())
+fn has_local_file(path: Option<&str>) -> bool {
+    path.is_some_and(|path| std::path::Path::new(path).is_file())
 }
 
 /// Worker-thread body of a download. The episode is only marked downloaded
@@ -4039,40 +4162,49 @@ fn run_download(store: &Store, tx: &WorkTx, episode: &Episode, quiet: bool) {
     }
 }
 
-/// A "more" menu button holding a row's secondary actions, used at phone
-/// width. The popover closes before the action runs, because some actions
-/// rebuild the list and drop this row.
 /// Icon name, label, and what the action does.
 type RowAction<'a> = (&'a str, &'a str, Box<dyn Fn()>);
 
-fn row_menu(actions: Vec<RowAction<'_>>) -> gtk::MenuButton {
+/// A "more" button. The popover is built on the first click, not when the
+/// row is created, and it is unparented when it closes so the button does
+/// not keep the row alive.
+fn row_menu(actions: Vec<RowAction<'static>>) -> gtk::Button {
+    let button = gtk::Button::from_icon_name("view-more-symbolic");
+    button.set_tooltip_text(Some("More"));
+    button.add_css_class("flat");
+    button.set_valign(gtk::Align::Center);
+    let actions = Rc::new(actions);
+    button.connect_clicked(move |button| popup_menu(button, actions.clone()));
+    button
+}
+
+fn popup_menu(button: &gtk::Button, actions: Rc<Vec<RowAction<'static>>>) {
     let popover = gtk::Popover::new();
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    for (icon, label, act) in actions {
-        let button = gtk::Button::new();
-        button.add_css_class("flat");
+    for index in 0..actions.len() {
+        let (icon, label, _) = actions[index];
+        let item = gtk::Button::new();
+        item.add_css_class("flat");
         let content = adw::ButtonContent::builder()
             .icon_name(icon)
             .label(label)
             .halign(gtk::Align::Start)
             .build();
-        button.set_child(Some(&content));
+        item.set_child(Some(&content));
         let pop = popover.clone();
-        button.connect_clicked(move |_| {
+        let actions = Rc::clone(&actions);
+        item.connect_clicked(move |_| {
             pop.popdown();
-            act();
+            (actions[index].2)();
         });
-        column.append(&button);
+        column.append(&item);
     }
     popover.set_child(Some(&column));
-    let menu = gtk::MenuButton::builder()
-        .icon_name("view-more-symbolic")
-        .tooltip_text("More")
-        .popover(&popover)
-        .valign(gtk::Align::Center)
-        .build();
-    menu.add_css_class("flat");
-    menu
+    popover.set_parent(button);
+    popover.connect_closed(|pop| {
+        pop.unparent();
+    });
+    popover.popup();
 }
 
 fn player_bar() -> Bar {
@@ -4429,17 +4561,24 @@ fn label_markup_ok(markup: &str) -> bool {
 
 /// "15 min left · 25 Nov 2026 · Show": time first, so it is what survives
 /// the ellipsis on a narrow phone.
-fn episode_subtitle(episode: &Episode) -> String {
+fn episode_subtitle(
+    played: bool,
+    position_ms: i64,
+    duration_ms: Option<i64>,
+    published: i64,
+    show_title: &str,
+) -> String {
+    let position = if played { 0 } else { position_ms };
     let mut parts = Vec::new();
-    if let Some(left) = model::time_left(shown_position(episode), episode.duration_ms) {
+    if let Some(left) = model::time_left(position, duration_ms) {
         parts.push(left);
     }
-    let date = model::format_date(episode.published);
+    let date = model::format_date(published);
     if !date.is_empty() {
         parts.push(date);
     }
-    if !episode.show_title.is_empty() {
-        parts.push(episode.show_title.clone());
+    if !show_title.is_empty() {
+        parts.push(show_title.to_string());
     }
     if parts.is_empty() {
         "–".into()
@@ -4454,7 +4593,7 @@ fn episode_subtitle(episode: &Episode) -> String {
 fn refresh_feed(store: &Store, id: i64, url: &str) -> std::result::Result<usize, String> {
     let feed = net::fetch_feed(url)?;
     store.apply_feed(id, &feed)?;
-    let stored = store.episodes_for_show(id)?.len();
+    let stored = store.episode_count(id)? as usize;
     if stored == 0 {
         return Err(if feed.episodes.is_empty() {
             "The feed lists no episodes".to_string()
@@ -4502,15 +4641,147 @@ fn apply_show_status(status: &adw::StatusPage, state: &ShowPageState, this: &Rc<
     }
 }
 
-fn show_more_row() -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.set_widget_name("show-more");
-    let label = gtk::Label::new(Some("Show more"));
-    label.add_css_class("heading");
-    label.set_margin_top(12);
-    label.set_margin_bottom(12);
-    row.set_child(Some(&label));
-    row
+struct RowParts {
+    root: gtk::Box,
+    text: gtk::Box,
+    cover: gtk::Widget,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    downloaded: gtk::Image,
+    played: gtk::Image,
+    picture: gtk::Picture,
+    placeholder: gtk::Image,
+    play: gtk::Button,
+    menu: gtk::Button,
+}
+
+fn virtual_row_parts() -> RowParts {
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    root.add_css_class("episode-row");
+    root.set_focusable(true);
+    root.set_overflow(gtk::Overflow::Hidden);
+    let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    mark.add_css_class("playing-mark");
+    mark.set_size_request(4, 24);
+    mark.set_valign(gtk::Align::Center);
+    root.append(&mark);
+    let cover = crate::covers::thumb_cover();
+    // The picture's widget name is the cover-cache key. Only the placeholder
+    // gets a stable name.
+    cover.placeholder.set_widget_name("lytt-placeholder");
+    cover.root.set_widget_name("lytt-cover");
+    root.append(&cover.root);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_widget_name("lytt-text");
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    let title = gtk::Label::new(None);
+    title.set_widget_name("lytt-title");
+    title.set_wrap(true);
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    title.set_lines(2);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_width_chars(1);
+    title.set_halign(gtk::Align::Start);
+    title.set_xalign(0.0);
+    let meta = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let downloaded = gtk::Image::from_icon_name("folder-download-symbolic");
+    downloaded.set_widget_name("lytt-downloaded");
+    downloaded.set_pixel_size(12);
+    downloaded.add_css_class("dim-label");
+    downloaded.set_tooltip_text(Some("Downloaded"));
+    downloaded.set_visible(false);
+    let played = gtk::Image::from_icon_name("object-select-symbolic");
+    played.set_widget_name("lytt-played");
+    played.set_pixel_size(12);
+    played.add_css_class("dim-label");
+    played.set_tooltip_text(Some("Played"));
+    played.set_visible(false);
+    let subtitle = gtk::Label::new(None);
+    subtitle.set_widget_name("lytt-subtitle");
+    subtitle.add_css_class("dim-label");
+    subtitle.add_css_class("caption");
+    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    subtitle.set_halign(gtk::Align::Start);
+    subtitle.set_xalign(0.0);
+    subtitle.set_width_chars(1);
+    subtitle.set_hexpand(true);
+    meta.append(&downloaded);
+    meta.append(&played);
+    meta.append(&subtitle);
+    text.append(&title);
+    text.append(&meta);
+    root.append(&text);
+    let play = icon_button("media-playback-start-symbolic", "Play");
+    play.set_widget_name("lytt-play");
+    root.append(&play);
+    let menu = gtk::Button::from_icon_name("view-more-symbolic");
+    menu.set_widget_name("lytt-menu");
+    menu.set_tooltip_text(Some("More"));
+    menu.add_css_class("flat");
+    menu.set_valign(gtk::Align::Center);
+    root.append(&menu);
+    RowParts {
+        root,
+        text,
+        cover: cover.root,
+        title,
+        subtitle,
+        downloaded,
+        played,
+        picture: cover.picture,
+        placeholder: cover.placeholder,
+        play,
+        menu,
+    }
+}
+
+fn row_parts(row: &gtk::Widget) -> Option<RowParts> {
+    // Look the widgets up for the duration of bind. Keeping an owned copy
+    // on the row (qdata, a map) is unnecessary: the names stay on the children.
+    let root = row.clone().downcast::<gtk::Box>().ok()?;
+    Some(RowParts {
+        title: find_named(row, "lytt-title")?.downcast().ok()?,
+        subtitle: find_named(row, "lytt-subtitle")?.downcast().ok()?,
+        downloaded: find_named(row, "lytt-downloaded")?.downcast().ok()?,
+        played: find_named(row, "lytt-played")?.downcast().ok()?,
+        picture: find_picture(row)?,
+        placeholder: find_named(row, "lytt-placeholder")?.downcast().ok()?,
+        play: find_named(row, "lytt-play")?.downcast().ok()?,
+        menu: find_named(row, "lytt-menu")?.downcast().ok()?,
+        text: find_named(row, "lytt-text")?.downcast().ok()?,
+        cover: find_named(row, "lytt-cover")?,
+        root,
+    })
+}
+
+fn find_picture(widget: &gtk::Widget) -> Option<gtk::Picture> {
+    if let Ok(picture) = widget.clone().downcast::<gtk::Picture>() {
+        return Some(picture);
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = find_picture(&current) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+/// The recycled row's widget name is the episode id. Buttons and the title
+/// sit inside that row, so walk up until a name parses.
+fn row_episode_id(widget: &gtk::Widget) -> Option<i64> {
+    let mut current = Some(widget.clone());
+    while let Some(widget) = current {
+        if let Ok(id) = widget.widget_name().parse::<i64>()
+            && id > 0
+        {
+            return Some(id);
+        }
+        current = widget.parent();
+    }
+    None
 }
 
 fn episode_list() -> gtk::ListBox {
@@ -4519,6 +4790,15 @@ fn episode_list() -> gtk::ListBox {
     list.set_selection_mode(gtk::SelectionMode::None);
     list.set_valign(gtk::Align::Start);
     list
+}
+
+fn fill_trace_label(bit: u8) -> &'static str {
+    match bit {
+        VIEW_CONTINUE => "view-continue-fill",
+        VIEW_NEW => "view-new-fill",
+        VIEW_DOWNLOADS => "view-downloads-fill",
+        _ => "view-fill",
+    }
 }
 
 fn view_trace_label(name: &str) -> &'static str {
