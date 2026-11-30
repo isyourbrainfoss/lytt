@@ -6,17 +6,11 @@ use crate::feed;
 use crate::itunes::{self, parse_search};
 use crate::model::{ItunesHit, ParsedFeed};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const USER_AGENT: &str = "PodcastGTK/0.1.0";
 const MAX_FEED_BYTES: u64 = 8 * 1024 * 1024;
-
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .build()
-}
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
     let bytes = fetch_bytes(url, MAX_FEED_BYTES, Duration::from_secs(30))?;
@@ -62,27 +56,109 @@ pub fn search_itunes(term: &str) -> Result<Vec<ItunesHit>, String> {
     parse_search(&body)
 }
 
+/// Downloads for episodes. No overall deadline (an episode can take minutes
+/// on a phone); instead connecting and each read have their own timeout.
+fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .build()
+}
+
+/// The temporary name a download is written to before it is complete.
+pub fn partial_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".into());
+    dest.with_file_name(format!("{name}.part"))
+}
+
+/// Download `url` to `dest` atomically: the body goes to `dest.part`, is
+/// checked against Content-Length when the server sent one, synced, and only
+/// then renamed to `dest`. On any error the partial file is removed, so
+/// `dest` either does not exist or is complete.
 pub fn download_to(url: &str, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let response = agent()
+    let tmp = partial_path(dest);
+    let result = download_body(url, &tmp);
+    match result {
+        Ok(()) => std::fs::rename(&tmp, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        }),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+fn download_body(url: &str, tmp: &Path) -> Result<(), String> {
+    let response = download_agent()
         .get(url)
         .set("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| e.to_string())?;
+    let expected = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let mut reader = response.into_reader();
-    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(tmp).map_err(|e| e.to_string())?;
     let mut buf = [0_u8; 64 * 1024];
+    let mut written: u64 = 0;
     loop {
         let read = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if read == 0 {
             break;
         }
         file.write_all(&buf[..read]).map_err(|e| e.to_string())?;
+        written += read as u64;
+    }
+    check_complete(written, expected)?;
+    if written == 0 {
+        return Err("The server sent an empty file".into());
     }
     file.flush().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// A body shorter (or longer) than the announced Content-Length is partial.
+pub fn check_complete(written: u64, expected: Option<u64>) -> Result<(), String> {
+    match expected {
+        Some(len) if len != written => {
+            Err(format!("Download incomplete: got {written} of {len} bytes"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Remove `*.part` files left behind by a download that was killed.
+pub fn remove_partials(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("part")
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Whether a stream that is starting should also be kept on disk.
+pub fn should_keep_stream(enabled: bool, uri: &str, has_local_file: bool, in_flight: bool) -> bool {
+    enabled
+        && !has_local_file
+        && !in_flight
+        && (uri.starts_with("http://") || uri.starts_with("https://"))
 }
 
 pub fn download_filename(episode_id: i64, url: &str) -> String {
@@ -105,5 +181,91 @@ mod tests {
     fn live_itunes_search() {
         let hits = search_itunes("radio").unwrap();
         assert!(!hits.is_empty());
+    }
+
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    /// Serve one HTTP response on a local port. `announce` is the
+    /// Content-Length header; `body` is what is actually sent before close.
+    fn serve_once(announce: usize, body: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok() {
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {announce}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/episode.mp3")
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("podcast-gtk-net-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn complete_download_is_renamed_into_place() {
+        let dir = scratch("ok");
+        let dest = dir.join("7.mp3");
+        let url = serve_once(11, b"hello audio");
+        download_to(&url, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello audio");
+        assert!(!partial_path(&dest).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_download_leaves_nothing_behind() {
+        let dir = scratch("short");
+        let dest = dir.join("8.mp3");
+        let url = serve_once(1000, b"only a little");
+        assert!(download_to(&url, &dest).is_err());
+        assert!(!dest.exists());
+        assert!(!partial_path(&dest).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn length_check_and_partial_cleanup() {
+        assert!(check_complete(10, Some(10)).is_ok());
+        assert!(check_complete(10, None).is_ok());
+        assert!(check_complete(9, Some(10)).is_err());
+        assert_eq!(
+            partial_path(Path::new("/x/12.mp3")),
+            PathBuf::from("/x/12.mp3.part")
+        );
+        let dir = scratch("partials");
+        std::fs::write(dir.join("1.mp3.part"), b"x").unwrap();
+        std::fs::write(dir.join("2.mp3"), b"x").unwrap();
+        assert_eq!(remove_partials(&dir), 1);
+        assert!(dir.join("2.mp3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_stream_only_once_and_only_for_remote_streams() {
+        let url = "https://example.com/a.mp3";
+        assert!(should_keep_stream(true, url, false, false));
+        assert!(!should_keep_stream(false, url, false, false));
+        assert!(!should_keep_stream(true, url, true, false));
+        assert!(!should_keep_stream(true, url, false, true));
+        assert!(!should_keep_stream(true, "file:///tmp/a.mp3", false, false));
     }
 }
