@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod covers;
+mod startup;
 mod window;
 
 use adw::prelude::*;
@@ -12,6 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 fn main() -> glib::ExitCode {
+    let trace = startup::Trace::start();
     let store = match open_library() {
         Ok(store) => store,
         Err(err) => {
@@ -19,6 +21,7 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::from(1);
         }
     };
+    trace.mark("db");
     glib::set_application_name("Lytt");
     let app = adw::Application::builder()
         .application_id("io.github.isyourbrainfoss.Lytt")
@@ -27,13 +30,14 @@ fn main() -> glib::ExitCode {
     let controller = Rc::new(RefCell::new(None::<Rc<window::Window>>));
     let current = controller.clone();
     let store_for_window = store.clone();
+    let trace_for_window = trace.clone();
     app.connect_activate(move |app| {
         if let Some(window) = app.active_window() {
             window.present();
             return;
         }
         add_icon_search_path();
-        let window = window::Window::new(app, store_for_window.clone());
+        let window = window::Window::new(app, store_for_window.clone(), trace_for_window.clone());
         *current.borrow_mut() = Some(window);
     });
     app.connect_shutdown(move |_| {

@@ -37,5 +37,8 @@ debug = 0
 incremental = false
 
 [profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = true
 debug = 0

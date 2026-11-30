@@ -1043,6 +1043,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lytt"
+version = "0.1.0"
+dependencies = [
+ "gstreamer",
+ "gtk4",
+ "libadwaita",
+ "quick-xml",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "ureq",
+ "zbus",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1190,21 +1205,6 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "lytt"
-version = "0.1.0"
-dependencies = [
- "gstreamer",
- "gtk4",
- "libadwaita",
- "quick-xml",
- "rusqlite",
- "serde",
- "serde_json",
- "ureq",
- "zbus",
-]
 
 [[package]]
 name = "polling"

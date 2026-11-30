@@ -6,6 +6,54 @@ The app was called Podcast GTK during development. Entries below the rename entr
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
+## 2026-11-30 — Startup: first frame before audio, paged lists, indexes
+
+### What
+
+`LYTT_STARTUP_TRACE=1` prints `lytt: startup <phase> <ms>` to stderr for `main`, `db`, `window`, `first-frame` and `deferred`. With the variable unset, the trace formats nothing. `LYTT_EXIT_AFTER_FIRST_FRAME=1` quits after the `first-frame` line and before deferred init, so a benchmark loop can time the paint. The first frame is the window frame clock's `after-paint`, connected from `map` before `present`. If that clock is missing, an idle callback runs the same path so the process does not wait forever.
+
+GStreamer (`gst::init` and the playbin), the MPRIS session bus, `remove_partials`, and reopening the saved episode are deferred until an idle callback after the first frame. A missing session bus is ignored. The saved episode still loads paused at its saved position, just after the first frame. Screenshot runs (`LYTT_CAPTURE`) never open the audio pipeline. The subscribe dialog and the Now playing page are built on first use. Only the visible library view is filled at start (Continue). Other views fill on first show, and a reload marks the ones already built dirty. New shows the newest 200 unplayed episodes plus a "Show more" row (`NEW_LIST_PAGE`). The first 16 row covers are requested immediately. The rest wait until deferred init. `examples/benchseed.rs` seeds a library (`cargo run --release --example benchseed -- <dir> 20 300`).
+
+SQLite gains indexes, created once: `episodes_show_published (show_id, published DESC, id DESC)`, partial `episodes_continue` on `(position_updated_at DESC, id DESC) WHERE played = 0 AND position_ms > 0`, partial `episodes_new` on `(published DESC, id DESC) WHERE played = 0 AND position_ms = 0`, partial `episodes_local_path`, `queue_sort (sort_index, episode_id)`, and `chapters_episode (episode_id, start_ms)`. A later open only reads `sqlite_master`. WAL and `synchronous=FULL` stay. `EXPLAIN QUERY PLAN` for those queries is `list_queries_use_the_startup_indexes`. A general `(played, position_ms)` index was left out because the planner preferred it and then sorted the continue and new lists.
+
+The release profile is `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, `debug = 0`. Panic stays unwind. Nothing in the tree uses `catch_unwind`, and a panic on the art or download thread should not abort the process. `build-aux/cargo-build.py` already passes `--release`. The 500 ms UI tick and the 50 ms art poll are still always armed. The battery entry removes them.
+
+### Why
+
+On a 6000-episode library the cost was building every row and starting GStreamer before the window painted. The database open itself was already under a millisecond.
+
+Measured on this desk with `cargo run --release --no-default-features --example querytime` (the example was deleted after the run). The library was 20 shows × 300 episodes. Before the indexes, release with `strip` and `debug = 0` and no LTO: open under 1 ms, `new_list` 20–21 ms (5969 rows), `continue_list` 1–2 ms (31), `queue` 1 ms (10), `shows` under 1 ms (20). After the indexes, fat LTO, second open (indexes already present): open 359 µs, full `new_list` 12201 µs (5969 rows), `new_list_limited(200)` 297 µs (more rows remain), `continue_list` 62 µs (31), `queue` 32 µs (10), `shows` 24 µs (20). The first open that created the indexes took 10565 µs. Startup fills Continue only, so that path is the 62 µs query plus a handful of rows. The first frame was not measured here: this desk has no Xvfb. `LYTT_STARTUP_TRACE` and `LYTT_EXIT_AFTER_FIRST_FRAME` are the hooks for that measurement under `GDK_BACKEND=x11` and `GSK_RENDERER=cairo`.
+
+### Files
+
+- `Cargo.toml`
+- `Cargo.lock`
+- `src/startup.rs`
+- `src/main.rs`
+- `src/window.rs`
+- `src/store.rs`
+- `examples/benchseed.rs`
+
+### sha256
+
+| File | sha256 |
+|---|---|
+| `Cargo.toml` | `16b4ec85ceca0b54d48ad3a82c5f9b4b76ed01fd18145ddb2d1813b3549dac58` |
+| `Cargo.lock` | `fc0a633e1503d88ad306b71db8e8e3f3d221b255e70808892d47924436cdb720` |
+| `src/startup.rs` | `029d25fdc0b712ec144eaec4b47ad5f154b5fbfcda6b13c0af15e309e06a46f4` |
+| `src/main.rs` | `eef3f89ae82fc8b45e0bd6bf37cac9431c3235747c9638d3ec8fec2fa5e69dda` |
+| `src/window.rs` | `cd8fc68bc07b6904757a46421a9e7f47ae8f58f9e75fe1238712fba36c213969` |
+| `src/store.rs` | `9798bf820a84f85ec4701a1f4600c7dbc15751599109c4c5c39f262e5754da11` |
+| `examples/benchseed.rs` | `e593a59bf69ee58410d9696665ec67af6d067cfda2fab4e43ddabaf3faa89fc1` |
+
+### Off switch
+
+`LYTT_STARTUP_TRACE` and `LYTT_EXIT_AFTER_FIRST_FRAME` are inert when unset. There is no switch that puts GStreamer back before the first frame. Revert the commit to do that.
+
+### Rollback
+
+Revert this commit. Existing databases keep the new indexes; they are harmless if the old queries return. A database created by this build still opens in the previous build because the schema tables did not change.
+
 ## 2026-11-30 — Rename Podcast GTK to Lytt
 
 ### What

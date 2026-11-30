@@ -222,15 +222,28 @@ impl Store {
         )
     }
 
-    /// Unplayed episodes that have not been started.
+    /// Unplayed episodes that have not been started, newest first.
     pub fn new_list(&self) -> Result<Vec<Episode>> {
-        self.query_episodes(
+        let (rows, _) = self.new_list_limited(i64::MAX)?;
+        Ok(rows)
+    }
+
+    /// Newest unplayed episodes, plus whether another page exists.
+    /// `limit` rows are returned. One extra row is fetched only to set the flag.
+    pub fn new_list_limited(&self, limit: i64) -> Result<(Vec<Episode>, bool)> {
+        let limit = limit.max(0);
+        let mut rows = self.query_episodes(
             &format!(
                 "{EPISODE_SQL} WHERE e.played = 0 AND e.position_ms = 0 \
-                 ORDER BY e.published DESC, e.id DESC"
+                 ORDER BY e.published DESC, e.id DESC LIMIT ?1"
             ),
-            &[],
-        )
+            &[limit.saturating_add(1)],
+        )?;
+        let more = rows.len() as i64 > limit;
+        if more {
+            rows.truncate(limit as usize);
+        }
+        Ok((rows, more))
     }
 
     pub fn downloads(&self) -> Result<Vec<Episode>> {
@@ -723,6 +736,22 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
+    /// `EXPLAIN QUERY PLAN` detail lines, for tests.
+    pub fn query_plan(&self, sql: &str) -> Result<String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut plan = String::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let detail: String = row.get(3).map_err(|e| e.to_string())?;
+            plan.push_str(&detail);
+            plan.push('\n');
+        }
+        Ok(plan)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.inner
             .lock()
@@ -865,6 +894,59 @@ fn migrate(conn: &Connection) -> Result<()> {
     .map_err(|e| e.to_string())?;
     ensure_column(conn, "shows", "image_url", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "episodes", "image_url", "TEXT NOT NULL DEFAULT ''")?;
+    // Startup lists. Partial indexes match the WHERE clauses in continue_list,
+    // new_list and downloads. A steady-state open only reads sqlite_master.
+    // EXPLAIN QUERY PLAN is checked in the unit test.
+    ensure_index(
+        conn,
+        "episodes_show_published",
+        "CREATE INDEX episodes_show_published ON episodes (show_id, published DESC, id DESC)",
+    )?;
+    ensure_index(
+        conn,
+        "episodes_continue",
+        "CREATE INDEX episodes_continue ON episodes (position_updated_at DESC, id DESC) \
+         WHERE played = 0 AND position_ms > 0",
+    )?;
+    ensure_index(
+        conn,
+        "episodes_new",
+        "CREATE INDEX episodes_new ON episodes (published DESC, id DESC) \
+         WHERE played = 0 AND position_ms = 0",
+    )?;
+    ensure_index(
+        conn,
+        "episodes_local_path",
+        "CREATE INDEX episodes_local_path ON episodes (local_path) \
+         WHERE local_path IS NOT NULL AND local_path != ''",
+    )?;
+    ensure_index(
+        conn,
+        "queue_sort",
+        "CREATE INDEX queue_sort ON queue_items (sort_index, episode_id)",
+    )?;
+    ensure_index(
+        conn,
+        "chapters_episode",
+        "CREATE INDEX chapters_episode ON chapters (episode_id, start_ms)",
+    )?;
+    Ok(())
+}
+
+fn ensure_index(conn: &Connection, name: &str, sql: &str) -> Result<()> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            params![name],
+            |_| Ok(1i64),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if exists {
+        return Ok(());
+    }
+    conn.execute(sql, []).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1163,5 +1245,118 @@ mod tests {
         assert!(!migrate_legacy_library(&fresh, &absent).unwrap());
         assert!(!fresh.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_queries_use_the_startup_indexes() {
+        let dir =
+            std::env::temp_dir().join(format!("lytt-plan-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe("https://example.com/plan.xml", "Plan")
+            .unwrap();
+        let episodes = (0..5)
+            .map(|index| ParsedEpisode {
+                guid: format!("g{index}"),
+                title: format!("Episode {index}"),
+                description: String::new(),
+                audio_url: format!("https://example.com/{index}.mp3"),
+                mime: "audio/mpeg".into(),
+                duration_ms: Some(3_600_000),
+                published: 1_700_000_000 + index,
+                image_url: String::new(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            })
+            .collect();
+        store
+            .apply_feed(
+                show,
+                &ParsedFeed {
+                    title: "Plan".into(),
+                    description: String::new(),
+                    site_url: String::new(),
+                    image_url: String::new(),
+                    author: String::new(),
+                    episodes,
+                },
+            )
+            .unwrap();
+        let eps = store.episodes_for_show(show).unwrap();
+        store.save_position(eps[0].id, 600_000, false, 1.0).unwrap();
+        store.queue_add(eps[1].id).unwrap();
+        store
+            .set_local_path(eps[2].id, Some("/tmp/lytt-plan.mp3"))
+            .unwrap();
+        store
+            .replace_chapters(
+                eps[2].id,
+                &[crate::model::Chapter {
+                    start_ms: 1_000,
+                    title: "Intro".into(),
+                    url: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let (page, more) = store.new_list_limited(2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(more);
+        assert!(page.iter().all(|episode| episode.position_ms == 0));
+
+        let show_plan = store
+            .query_plan(
+                "SELECT e.id FROM episodes e JOIN shows s ON s.id = e.show_id \
+                 WHERE e.show_id = 1 ORDER BY e.published DESC, e.id DESC",
+            )
+            .unwrap();
+        assert!(show_plan.contains("episodes_show_published"), "{show_plan}");
+        let continue_plan = store
+            .query_plan(
+                "SELECT e.id FROM episodes e JOIN shows s ON s.id = e.show_id \
+                 WHERE e.position_ms > 0 AND e.played = 0 \
+                 ORDER BY e.position_updated_at DESC, e.id DESC",
+            )
+            .unwrap();
+        assert!(
+            continue_plan.contains("episodes_continue"),
+            "{continue_plan}"
+        );
+        let new_plan = store
+            .query_plan(
+                "SELECT e.id FROM episodes e JOIN shows s ON s.id = e.show_id \
+                 WHERE e.played = 0 AND e.position_ms = 0 \
+                 ORDER BY e.published DESC, e.id DESC",
+            )
+            .unwrap();
+        assert!(new_plan.contains("episodes_new"), "{new_plan}");
+        let download_plan = store
+            .query_plan(
+                "SELECT e.id FROM episodes e JOIN shows s ON s.id = e.show_id \
+                 WHERE e.local_path IS NOT NULL AND e.local_path != '' \
+                 ORDER BY e.title COLLATE NOCASE",
+            )
+            .unwrap();
+        assert!(
+            download_plan.contains("episodes_local_path"),
+            "{download_plan}"
+        );
+        let queue_plan = store
+            .query_plan(
+                "SELECT e.id FROM episodes e JOIN shows s ON s.id = e.show_id \
+                 JOIN queue_items q ON q.episode_id = e.id \
+                 ORDER BY q.sort_index, q.episode_id",
+            )
+            .unwrap();
+        assert!(queue_plan.contains("queue_sort"), "{queue_plan}");
+        let chapter_plan = store
+            .query_plan("SELECT start_ms FROM chapters WHERE episode_id = 1 ORDER BY start_ms, id")
+            .unwrap();
+        assert!(chapter_plan.contains("chapters_episode"), "{chapter_plan}");
+
+        // Indexes already exist, so this open does not create them again.
+        let _again = Store::open(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

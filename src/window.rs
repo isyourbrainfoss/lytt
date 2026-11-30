@@ -52,6 +52,17 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Newest unplayed rows built at once. Further rows are a "Show more" action.
+const NEW_LIST_PAGE: i64 = 200;
+/// Covers fetched before the first frame. The rest wait until deferred init.
+const EAGER_ART_ROWS: usize = 16;
+
+const VIEW_CONTINUE: u8 = 1 << 0;
+const VIEW_QUEUE: u8 = 1 << 1;
+const VIEW_NEW: u8 = 1 << 2;
+const VIEW_SHOWS: u8 = 1 << 3;
+const VIEW_DOWNLOADS: u8 = 1 << 4;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
     Library,
@@ -66,6 +77,13 @@ enum Work {
     Chapters(i64),
     /// A download thread for this episode finished (either way).
     DownloadDone(i64),
+}
+
+struct PendingArt {
+    picture: gtk::Picture,
+    placeholder: gtk::Image,
+    url: Option<String>,
+    edge: u32,
 }
 
 struct PlayState {
@@ -99,28 +117,12 @@ pub struct Window {
     bar_back: gtk::Button,
     bar_fwd: gtk::Button,
     bar_pos: gtk::Label,
-    np_page: adw::NavigationPage,
-    np_title: gtk::Label,
-    np_show: gtk::Label,
-    np_scale: gtk::Scale,
-    np_pos: gtk::Label,
-    np_dur: gtk::Label,
-    np_play: gtk::Button,
-    np_back: gtk::Button,
-    np_fwd: gtk::Button,
-    np_speed: gtk::Button,
-    np_sleep: gtk::Button,
-    np_chapters: gtk::ListBox,
-    np_chapters_label: gtk::Label,
     bar_cover: gtk::Picture,
     bar_fallback: gtk::Image,
     bar_scale: gtk::Scale,
     bar_open: gtk::Button,
-    np_cover: gtk::Picture,
-    np_fallback: gtk::Image,
-    np_blur_a: gtk::Picture,
-    np_blur_b: gtk::Picture,
-    np_overlay: gtk::Overlay,
+    np_page: RefCell<Option<adw::NavigationPage>>,
+    np: RefCell<Option<NowPlaying>>,
     art: crate::covers::ArtBoard,
     bound_art: RefCell<Option<String>>,
     large_art: RefCell<Option<(String, gtk::gdk::Texture)>>,
@@ -128,10 +130,10 @@ pub struct Window {
     blur_on_b: Cell<bool>,
     blur_gen: Cell<u64>,
     blur_anim: RefCell<Option<adw::TimedAnimation>>,
-    search_results: gtk::ListBox,
-    subscribe_dialog: adw::Dialog,
+    search_results: RefCell<Option<gtk::ListBox>>,
+    subscribe_dialog: RefCell<Option<adw::Dialog>>,
     store: Store,
-    player: Player,
+    player: RefCell<Option<Player>>,
     mpris: RefCell<Option<mpris::Mpris>>,
     mpris_rx: RefCell<Receiver<Cmd>>,
     work_rx: RefCell<Receiver<Work>>,
@@ -144,10 +146,18 @@ pub struct Window {
     /// Episodes with a download thread running, so each is fetched once.
     downloading: RefCell<std::collections::HashSet<i64>>,
     me: RefCell<Weak<Window>>,
+    trace: crate::startup::Trace,
+    startup_done: Cell<bool>,
+    first_frame_seen: Cell<bool>,
+    paint_armed: Cell<bool>,
+    views_filled: Cell<u8>,
+    views_dirty: Cell<u8>,
+    new_limit: Cell<i64>,
+    deferred_art: RefCell<Vec<PendingArt>>,
 }
 
 impl Window {
-    pub fn new(app: &adw::Application, store: Store) -> Rc<Self> {
+    pub fn new(app: &adw::Application, store: Store, trace: crate::startup::Trace) -> Rc<Self> {
         let capture = std::env::var_os("LYTT_CAPTURE").is_some();
         let (width, height) = parse_size(960, 640);
         apply_scheme();
@@ -157,30 +167,11 @@ impl Window {
                 settings.set_gtk_enable_animations(false);
             }
         }
-        let player = match Player::new(if capture {
-            SinkPref::Fake
-        } else {
-            SinkPref::Auto
-        }) {
-            Ok(player) => player,
-            Err(err) => {
-                eprintln!("lytt: audio: {err}");
-                Player::new(SinkPref::Fake).expect("fakesink player")
-            }
-        };
         let (work_tx, work_rx) = mpsc::channel();
+        // Replaced once MPRIS starts, after the first frame. Dropping the
+        // sender makes `try_recv` return immediately until then.
         let (mpris_tx, mpris_rx) = mpsc::channel();
-        let mpris = if capture {
-            None
-        } else {
-            match mpris::Mpris::start(mpris_tx) {
-                Ok(mpris) => Some(mpris),
-                Err(err) => {
-                    eprintln!("lytt: MPRIS unavailable: {err}");
-                    None
-                }
-            }
-        };
+        drop(mpris_tx);
 
         let toast = adw::ToastOverlay::new();
         let split = adw::NavigationSplitView::new();
@@ -244,7 +235,6 @@ impl Window {
         let content_page = adw::NavigationPage::new(&nav, "Library");
         split.set_content(Some(&content_page));
 
-        let (np_page, np) = now_playing_page();
         let bar = player_bar();
         let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
         shell.append(&split);
@@ -273,23 +263,6 @@ impl Window {
         breakpoint.add_setter(&bar.position, "visible", Some(&hidden));
         win.add_breakpoint(breakpoint);
 
-        let subscribe_dialog = subscribe_dialog();
-        let search_results = gtk::ListBox::new();
-        search_results.add_css_class("boxed-list");
-        search_results.set_selection_mode(gtk::SelectionMode::None);
-        if let Some(slot) = subscribe_dialog
-            .child()
-            .and_then(|w| find_named(&w, "search-results"))
-        {
-            if let Some(parent) = slot.parent() {
-                let scroll = gtk::ScrolledWindow::new();
-                scroll.set_vexpand(true);
-                scroll.set_min_content_height(160);
-                scroll.set_child(Some(&search_results));
-                replace_child(&parent, &slot, &scroll);
-            }
-        }
-
         let this = Rc::new(Self {
             app: app.clone(),
             win,
@@ -310,28 +283,12 @@ impl Window {
             bar_back: bar.back,
             bar_fwd: bar.forward,
             bar_pos: bar.position,
-            np_page,
-            np_title: np.title,
-            np_show: np.show,
-            np_scale: np.scale,
-            np_pos: np.position,
-            np_dur: np.duration,
-            np_play: np.play,
-            np_back: np.back,
-            np_fwd: np.forward,
-            np_speed: np.speed,
-            np_sleep: np.sleep,
-            np_chapters: np.chapters,
-            np_chapters_label: np.chapters_label,
             bar_cover: bar.cover,
             bar_fallback: bar.fallback,
             bar_scale: bar.scale,
             bar_open: bar.open,
-            np_cover: np.cover,
-            np_fallback: np.fallback,
-            np_blur_a: np.blur_a,
-            np_blur_b: np.blur_b,
-            np_overlay: np.overlay,
+            np_page: RefCell::new(None),
+            np: RefCell::new(None),
             art: crate::covers::ArtBoard::new(),
             bound_art: RefCell::new(None),
             large_art: RefCell::new(None),
@@ -339,11 +296,11 @@ impl Window {
             blur_on_b: Cell::new(false),
             blur_gen: Cell::new(0),
             blur_anim: RefCell::new(None),
-            search_results,
-            subscribe_dialog,
+            search_results: RefCell::new(None),
+            subscribe_dialog: RefCell::new(None),
             store,
-            player,
-            mpris: RefCell::new(mpris),
+            player: RefCell::new(None),
+            mpris: RefCell::new(None),
             mpris_rx: RefCell::new(mpris_rx),
             work_rx: RefCell::new(work_rx),
             work_tx,
@@ -363,6 +320,14 @@ impl Window {
             hidden_paused_since: Cell::new(None),
             downloading: RefCell::new(std::collections::HashSet::new()),
             me: RefCell::new(Weak::new()),
+            trace,
+            startup_done: Cell::new(false),
+            first_frame_seen: Cell::new(false),
+            paint_armed: Cell::new(false),
+            views_filled: Cell::new(0),
+            views_dirty: Cell::new(0),
+            new_limit: Cell::new(NEW_LIST_PAGE),
+            deferred_art: RefCell::new(Vec::new()),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.wire(refresh_btn, add_btn);
@@ -371,15 +336,18 @@ impl Window {
         if capture {
             let _ = this.store.seed_demo();
             this.reload_lists();
+            // No audio pipeline: the screenshot only needs the saved row.
             this.show_saved_episode(false);
             this.schedule_capture(width, height);
         } else {
-            this.show_saved_episode(true);
             this.install_signals();
-            // A download killed half-way leaves only a .part file; drop it.
-            net::remove_partials(&lytt::paths::downloads_dir());
         }
+        // Connect before present so the map handler sees the first paint.
+        this.arm_first_frame();
+        this.trace.mark("window");
         this.win.present();
+        // These ticks stay until the battery pass replaces them with wakes.
+        // Screenshots still drain art through the 50 ms poll.
         let tick = this.clone();
         glib::timeout_add_local(Duration::from_millis(500), move || {
             tick.on_tick();
@@ -396,6 +364,241 @@ impl Window {
             theme.maybe_render_blur();
         });
         this
+    }
+
+    /// First frame via the frame clock. If the clock never appears, idle runs
+    /// the same path so `LYTT_EXIT_AFTER_FIRST_FRAME` cannot hang.
+    fn arm_first_frame(&self) {
+        let this = self.rc();
+        let win = this.win.clone();
+        win.connect_map(move |win| {
+            if this.first_frame_seen.get() {
+                return;
+            }
+            if let Some(clock) = win.frame_clock() {
+                this.watch_paint(&clock);
+            } else {
+                let this = this.clone();
+                glib::idle_add_local_once(move || {
+                    if !this.first_frame_seen.get() {
+                        this.on_first_frame();
+                    }
+                });
+            }
+        });
+    }
+
+    fn watch_paint(&self, clock: &gtk::gdk::FrameClock) {
+        if self.paint_armed.replace(true) {
+            return;
+        }
+        let this = self.rc();
+        let id_slot: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
+        let slot = id_slot.clone();
+        let id = clock.connect_after_paint(move |_| {
+            if this.first_frame_seen.get() {
+                return;
+            }
+            if let Some(id) = slot.borrow_mut().take() {
+                if let Some(clock) = this.win.frame_clock() {
+                    clock.disconnect(id);
+                }
+            }
+            this.on_first_frame();
+        });
+        *id_slot.borrow_mut() = Some(id);
+    }
+
+    fn on_first_frame(&self) {
+        if self.first_frame_seen.replace(true) {
+            return;
+        }
+        self.trace.mark("first-frame");
+        if crate::startup::exit_after_first_frame() {
+            self.app.quit();
+            return;
+        }
+        let this = self.rc();
+        glib::idle_add_local_once(move || this.deferred_init());
+    }
+
+    fn deferred_init(&self) {
+        if self.startup_done.replace(true) {
+            return;
+        }
+        self.flush_deferred_art();
+        if !self.capture.get() {
+            let _ = self.ensure_player();
+            self.start_mpris();
+            // A download killed half-way leaves only a .part file; drop it.
+            net::remove_partials(&lytt::paths::downloads_dir());
+            // Restored paused, after the first frame so GStreamer is not on
+            // the path that paints the window.
+            self.show_saved_episode(true);
+        }
+        self.trace.mark("deferred");
+    }
+
+    fn flush_deferred_art(&self) {
+        let pending = std::mem::take(&mut *self.deferred_art.borrow_mut());
+        for item in pending {
+            self.art.request(
+                &item.picture,
+                &item.placeholder,
+                item.url.as_deref(),
+                item.edge,
+            );
+        }
+    }
+
+    fn request_row_art(
+        &self,
+        picture: &gtk::Picture,
+        placeholder: &gtk::Image,
+        url: Option<&str>,
+        edge: u32,
+        index: usize,
+    ) {
+        if self.startup_done.get() || index < EAGER_ART_ROWS {
+            self.art.request(picture, placeholder, url, edge);
+        } else {
+            self.deferred_art.borrow_mut().push(PendingArt {
+                picture: picture.clone(),
+                placeholder: placeholder.clone(),
+                url: url.map(str::to_string),
+                edge,
+            });
+        }
+    }
+
+    fn ensure_player(&self) -> bool {
+        if self.player.borrow().is_some() {
+            return true;
+        }
+        let pref = if self.capture.get() {
+            SinkPref::Fake
+        } else {
+            SinkPref::Auto
+        };
+        match Player::new(pref) {
+            Ok(player) => {
+                *self.player.borrow_mut() = Some(player);
+                true
+            }
+            Err(err) => {
+                eprintln!("lytt: audio: {err}");
+                match Player::new(SinkPref::Fake) {
+                    Ok(player) => {
+                        *self.player.borrow_mut() = Some(player);
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("lytt: audio: {err}");
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_mpris(&self) {
+        if self.capture.get() || self.mpris.borrow().is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        *self.mpris_rx.borrow_mut() = rx;
+        // No session bus is normal in a headless benchmark. Stay quiet.
+        if let Ok(mpris) = mpris::Mpris::start(tx) {
+            *self.mpris.borrow_mut() = Some(mpris);
+        }
+    }
+
+    fn audio_playing(&self) -> bool {
+        self.player
+            .borrow()
+            .as_ref()
+            .is_some_and(|player| player.is_playing())
+    }
+
+    fn audio_has_media(&self) -> bool {
+        self.player
+            .borrow()
+            .as_ref()
+            .is_some_and(|player| player.has_media())
+    }
+
+    fn audio_position_ms(&self) -> i64 {
+        self.player
+            .borrow()
+            .as_ref()
+            .map(|player| player.position_ms())
+            .unwrap_or(0)
+    }
+
+    fn audio_duration_ms(&self) -> Option<i64> {
+        self.player
+            .borrow()
+            .as_ref()
+            .and_then(|player| player.duration_ms())
+    }
+
+    fn audio_poll(&self) -> Vec<Event> {
+        self.player
+            .borrow()
+            .as_ref()
+            .map(|player| player.poll())
+            .unwrap_or_default()
+    }
+
+    fn audio_open(&self, uri: &str) -> std::result::Result<(), String> {
+        if !self.ensure_player() {
+            return Err("audio is unavailable".into());
+        }
+        let player = self.player.borrow();
+        let Some(player) = player.as_ref() else {
+            return Err("audio is unavailable".into());
+        };
+        player.open(uri)
+    }
+
+    fn audio_play(&self) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.play();
+        }
+    }
+
+    fn audio_pause(&self) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.pause();
+        }
+    }
+
+    fn audio_seek(&self, ms: i64) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.seek_ms(ms);
+        }
+    }
+
+    fn audio_queue_seek(&self, ms: i64) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.queue_seek(ms);
+        }
+    }
+
+    fn audio_set_rate(&self, rate: f64) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.set_rate(rate);
+        }
+    }
+
+    fn np(&self) -> Option<NowPlaying> {
+        self.np.borrow().clone()
+    }
+
+    fn set_np_sleep(&self, text: &str) {
+        if let Some(np) = self.np() {
+            np.sleep.set_label(text);
+        }
     }
 
     fn rc(&self) -> Rc<Self> {
@@ -434,7 +637,7 @@ impl Window {
         let this = self.rc();
         refresh_btn.connect_clicked(move |_| this.refresh_all());
         let this = self.rc();
-        add_btn.connect_clicked(move |_| this.subscribe_dialog.present(Some(&this.win)));
+        add_btn.connect_clicked(move |_| this.present_subscribe());
 
         self.bind_list(&self.continue_list, RowKind::Library);
         self.bind_list(&self.queue_list, RowKind::Queue);
@@ -454,18 +657,10 @@ impl Window {
         let this = self.rc();
         self.bar_play.connect_clicked(move |_| this.toggle_play());
         let this = self.rc();
-        self.np_play.connect_clicked(move |_| this.toggle_play());
-        let this = self.rc();
         self.bar_back
             .connect_clicked(move |_| this.skip(-this.store.skip_back_ms()));
         let this = self.rc();
         self.bar_fwd
-            .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
-        let this = self.rc();
-        self.np_back
-            .connect_clicked(move |_| this.skip(-this.store.skip_back_ms()));
-        let this = self.rc();
-        self.np_fwd
             .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
 
         let this = self.rc();
@@ -473,38 +668,17 @@ impl Window {
             .connect_clicked(move |_| this.open_now_playing());
 
         let this = self.rc();
-        self.np_scale.connect_change_value(move |_, _, value| {
-            this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
-            this.seek_to(value as i64);
-            glib::Propagation::Proceed
-        });
-        let this = self.rc();
         self.bar_scale.connect_change_value(move |_, _, value| {
             this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
             this.seek_to(value as i64);
             glib::Propagation::Proceed
         });
 
-        let this = self.rc();
-        self.np_speed
-            .connect_clicked(move |btn| this.speed_menu(btn));
-        let this = self.rc();
-        self.np_sleep
-            .connect_clicked(move |btn| this.sleep_menu(btn));
-
-        let this = self.rc();
-        self.search_results.connect_row_activated(move |_, row| {
-            let index = row.index() as usize;
-            if let Some(hit) = this.hits.borrow().get(index).cloned() {
-                this.subscribe_feed(&hit.feed_url, &hit.name, &hit.artwork);
-            }
-        });
-
         self.add_actions();
         let this = self.rc();
         self.win.connect_close_request(move |win| {
             this.flush_position();
-            if this.player.is_playing() {
+            if this.audio_playing() {
                 win.set_hide_on_close(true);
             } else {
                 this.inhibit.set_playing(false);
@@ -524,7 +698,98 @@ impl Window {
             }
         });
         self.win.add_controller(key);
-        self.wire_subscribe();
+    }
+
+    fn wire_now_playing(&self, np: &NowPlaying) {
+        let this = self.rc();
+        np.play.connect_clicked(move |_| this.toggle_play());
+        let this = self.rc();
+        np.back
+            .connect_clicked(move |_| this.skip(-this.store.skip_back_ms()));
+        let this = self.rc();
+        np.forward
+            .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
+        let this = self.rc();
+        np.scale.connect_change_value(move |_, _, value| {
+            this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
+            this.seek_to(value as i64);
+            glib::Propagation::Proceed
+        });
+        let this = self.rc();
+        np.speed.connect_clicked(move |btn| this.speed_menu(btn));
+        let this = self.rc();
+        np.sleep.connect_clicked(move |btn| this.sleep_menu(btn));
+        let this = self.rc();
+        np.chapters.connect_row_activated(move |_, row| {
+            if let Ok(ms) = row.widget_name().parse::<i64>() {
+                this.seek_to(ms);
+            }
+        });
+    }
+
+    fn ensure_now_playing(&self) {
+        if self.np.borrow().is_some() {
+            return;
+        }
+        let (page, np) = now_playing_page();
+        self.wire_now_playing(&np);
+        *self.np.borrow_mut() = Some(np);
+        *self.np_page.borrow_mut() = Some(page);
+        self.refresh_skip_labels();
+        self.refresh_chrome();
+        self.fill_chapters();
+    }
+
+    fn present_subscribe(&self) {
+        self.ensure_subscribe();
+        if let Some(dialog) = self.subscribe_dialog.borrow().clone() {
+            dialog.present(Some(&self.win));
+        }
+    }
+
+    fn ensure_subscribe(&self) {
+        if self.subscribe_dialog.borrow().is_some() {
+            return;
+        }
+        let (dialog, results) = build_subscribe_dialog();
+        let this = self.rc();
+        results.connect_row_activated(move |_, row| {
+            let index = row.index() as usize;
+            if let Some(hit) = this.hits.borrow().get(index).cloned() {
+                this.subscribe_feed(&hit.feed_url, &hit.name, &hit.artwork);
+            }
+        });
+        if let Some(child) = dialog.child() {
+            let this = self.rc();
+            if let Some(button) = find_named(&child, "subscribe").and_downcast::<gtk::Button>() {
+                let this = this.clone();
+                button.connect_clicked(move |_| {
+                    let url = this
+                        .subscribe_dialog
+                        .borrow()
+                        .as_ref()
+                        .and_then(|dialog| dialog.child())
+                        .as_ref()
+                        .and_then(|widget| find_named(widget, "feed-url"))
+                        .and_downcast::<gtk::Entry>()
+                        .map(|entry| entry.text().to_string())
+                        .unwrap_or_default();
+                    this.subscribe_feed(&url, "", "");
+                });
+            }
+            if let Some(button) = find_named(&child, "itunes-go").and_downcast::<gtk::Button>() {
+                let this = self.rc();
+                button.connect_clicked(move |_| this.search_itunes());
+            }
+            if let Some(entry) =
+                find_named(&child, "itunes-search").and_downcast::<gtk::SearchEntry>()
+            {
+                let this = self.rc();
+                entry.connect_activate(move |_| this.search_itunes());
+            }
+        }
+        *self.search_results.borrow_mut() = Some(results);
+        *self.subscribe_dialog.borrow_mut() = Some(dialog);
     }
 
     fn add_actions(&self) {
@@ -535,7 +800,7 @@ impl Window {
         self.action("about", |this| this.about());
         self.action("refresh", |this| this.refresh_all());
         self.action("subscribe", |this| {
-            this.subscribe_dialog.present(Some(&this.win));
+            this.present_subscribe();
         });
         let this = self.rc();
         let quit = gio::SimpleAction::new("quit", None);
@@ -581,45 +846,110 @@ impl Window {
             self.content_title.set_text(title);
         }
         self.split.set_show_content(true);
+        self.ensure_view(name);
+    }
+
+    fn view_bit(name: &str) -> Option<u8> {
+        match name {
+            "continue" => Some(VIEW_CONTINUE),
+            "queue" => Some(VIEW_QUEUE),
+            "new" => Some(VIEW_NEW),
+            "shows" => Some(VIEW_SHOWS),
+            "downloads" => Some(VIEW_DOWNLOADS),
+            _ => None,
+        }
+    }
+
+    fn ensure_view(&self, name: &str) {
+        let Some(bit) = Self::view_bit(name) else {
+            return;
+        };
+        let filled = self.views_filled.get();
+        let dirty = self.views_dirty.get();
+        if filled & bit == 0 || dirty & bit != 0 {
+            self.fill_view(bit);
+            self.views_filled.set(filled | bit);
+            self.views_dirty.set(dirty & !bit);
+        }
+    }
+
+    fn fill_view(&self, bit: u8) {
+        match bit {
+            VIEW_CONTINUE => self.fill_episode_list(
+                &self.continue_list,
+                &self.store.continue_list().unwrap_or_default(),
+                RowKind::Library,
+            ),
+            VIEW_QUEUE => self.fill_episode_list(
+                &self.queue_list,
+                &self.store.queue().unwrap_or_default(),
+                RowKind::Queue,
+            ),
+            VIEW_NEW => self.fill_new(),
+            VIEW_SHOWS => self.fill_shows(),
+            VIEW_DOWNLOADS => self.fill_episode_list(
+                &self.downloads_list,
+                &self.store.downloads().unwrap_or_default(),
+                RowKind::Downloads,
+            ),
+            _ => {}
+        }
+    }
+
+    fn fill_new(&self) {
+        let limit = self.new_limit.get().max(0);
+        let (episodes, more) = self
+            .store
+            .new_list_limited(limit)
+            .unwrap_or_else(|_| (Vec::new(), false));
+        self.fill_episode_list(&self.new_list, &episodes, RowKind::Library);
+        if more {
+            let row = gtk::ListBoxRow::new();
+            row.set_widget_name("show-more");
+            let label = gtk::Label::new(Some("Show more"));
+            label.add_css_class("heading");
+            label.set_margin_top(12);
+            label.set_margin_bottom(12);
+            row.set_child(Some(&label));
+            self.new_list.append(&row);
+            set_empty(&self.new_list, false);
+        }
     }
 
     fn bind_list(&self, list: &gtk::ListBox, kind: RowKind) {
         let this = self.rc();
         list.connect_row_activated(move |_, row| {
-            if let Ok(id) = row.widget_name().parse::<i64>() {
+            let name = row.widget_name();
+            if name == "show-more" {
+                this.new_limit
+                    .set(this.new_limit.get().saturating_add(NEW_LIST_PAGE));
+                this.fill_new();
+                return;
+            }
+            if let Ok(id) = name.parse::<i64>() {
                 this.play_id(id, kind == RowKind::Queue, true);
             }
         });
     }
 
     fn reload_lists(&self) {
-        self.fill_episode_list(
-            &self.continue_list,
-            &self.store.continue_list().unwrap_or_default(),
-            RowKind::Library,
-        );
-        self.fill_episode_list(
-            &self.queue_list,
-            &self.store.queue().unwrap_or_default(),
-            RowKind::Queue,
-        );
-        self.fill_episode_list(
-            &self.new_list,
-            &self.store.new_list().unwrap_or_default(),
-            RowKind::Library,
-        );
-        self.fill_episode_list(
-            &self.downloads_list,
-            &self.store.downloads().unwrap_or_default(),
-            RowKind::Downloads,
-        );
-        self.fill_shows();
+        let visible = self
+            .stack
+            .visible_child_name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| "continue".into());
+        let bit = Self::view_bit(&visible).unwrap_or(VIEW_CONTINUE);
+        self.fill_view(bit);
+        let filled = self.views_filled.get() | bit;
+        self.views_filled.set(filled);
+        self.views_dirty
+            .set((self.views_dirty.get() & !bit) | (filled & !bit));
     }
 
     fn fill_episode_list(&self, list: &gtk::ListBox, episodes: &[Episode], kind: RowKind) {
         clear(list);
-        for episode in episodes {
-            list.append(&self.episode_row(episode, kind));
+        for (index, episode) in episodes.iter().enumerate() {
+            list.append(&self.episode_row(episode, kind, index));
         }
         set_empty(list, episodes.is_empty());
     }
@@ -627,13 +957,13 @@ impl Window {
     fn fill_shows(&self) {
         let shows = self.store.shows().unwrap_or_default();
         clear(&self.shows_list);
-        for show in &shows {
-            self.shows_list.append(&self.show_row(show));
+        for (index, show) in shows.iter().enumerate() {
+            self.shows_list.append(&self.show_row(show, index));
         }
         set_empty(&self.shows_list, shows.is_empty());
     }
 
-    fn episode_row(&self, episode: &Episode, kind: RowKind) -> gtk::ListBoxRow {
+    fn episode_row(&self, episode: &Episode, kind: RowKind, index: usize) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(&episode.id.to_string());
         let playing = self.play.borrow().episode.as_ref().map(|item| item.id) == Some(episode.id);
@@ -652,8 +982,13 @@ impl Window {
         outer.append(&mark);
         let cover = crate::covers::thumb_cover();
         let url = art::choose_art_url(&episode.image_url, &episode.show_image_url);
-        self.art
-            .request(&cover.picture, &cover.placeholder, url, art::THUMB_PX);
+        self.request_row_art(
+            &cover.picture,
+            &cover.placeholder,
+            url,
+            art::THUMB_PX,
+            index,
+        );
         outer.append(&cover.root);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
@@ -778,12 +1113,12 @@ impl Window {
         let uri = model::media_uri(&episode);
         let skip_stream = self.capture.get() && uri.starts_with("http");
         if !skip_stream {
-            if let Err(err) = self.player.open(&uri) {
+            if let Err(err) = self.audio_open(&uri) {
                 self.toast(&err);
             } else {
-                self.player.set_rate(speed);
+                self.audio_set_rate(speed);
                 if episode.position_ms > 0 {
-                    self.player.queue_seek(episode.position_ms);
+                    self.audio_queue_seek(episode.position_ms);
                 }
             }
         }
@@ -791,8 +1126,8 @@ impl Window {
         if !episode.chapters_url.is_empty() && !self.capture.get() {
             self.fetch_remote_chapters(episode.id, episode.chapters_url.clone());
         }
-        if autoplay && !skip_stream && self.player.has_media() {
-            self.player.play();
+        if autoplay && !skip_stream && self.audio_has_media() {
+            self.audio_play();
             self.maybe_keep_stream();
         }
         self.sync_inhibit();
@@ -816,8 +1151,8 @@ impl Window {
             // Restored paused. record(Play) only stores which episode is current.
             let speed = self.play.borrow().speed;
             self.load_episode(episode, now.from_queue, false);
-            self.player.set_rate(speed);
-            self.player.pause();
+            self.audio_set_rate(speed);
+            self.audio_pause();
             self.sync_inhibit();
         } else {
             self.play.borrow_mut().episode = Some(episode.clone());
@@ -834,9 +1169,9 @@ impl Window {
             self.toast("Choose an episode first");
             return;
         }
-        if self.player.is_playing() {
+        if self.audio_playing() {
             self.user_pause();
-        } else if self.player.has_media() {
+        } else if self.audio_has_media() {
             let position = self.current_position();
             let duration = self
                 .play
@@ -849,7 +1184,7 @@ impl Window {
                 // finished): start over instead of ending at once.
                 self.seek_to(0);
             }
-            self.player.play();
+            self.audio_play();
             self.maybe_keep_stream();
             if let Some(episode) = self.play.borrow().episode.clone() {
                 let from_queue = self.play.borrow().from_queue;
@@ -868,7 +1203,7 @@ impl Window {
     }
 
     fn user_pause(&self) {
-        self.player.pause();
+        self.audio_pause();
         self.flush_position();
         self.sync_inhibit();
         self.refresh_chrome();
@@ -878,7 +1213,7 @@ impl Window {
     }
 
     fn user_stop(&self) {
-        self.player.pause();
+        self.audio_pause();
         self.seek_to(0);
         self.sync_inhibit();
     }
@@ -888,8 +1223,8 @@ impl Window {
             return;
         };
         let ms = ms.max(0);
-        if self.player.has_media() {
-            self.player.seek_ms(ms);
+        if self.audio_has_media() {
+            self.audio_seek(ms);
         }
         self.play.borrow_mut().shown_position = ms;
         let from_queue = self.play.borrow().from_queue;
@@ -907,16 +1242,18 @@ impl Window {
     fn set_speed(&self, speed: f64) {
         let speed = playback::clamp_speed(speed);
         self.play.borrow_mut().speed = speed;
-        self.player.set_rate(speed);
-        self.np_speed.set_label(&speed_label(speed));
+        self.audio_set_rate(speed);
+        if let Some(np) = self.np() {
+            np.speed.set_label(&speed_label(speed));
+        }
         self.flush_position();
         self.refresh_chrome();
         self.publish_mpris(false);
     }
 
     fn current_position(&self) -> i64 {
-        if self.player.has_media() && !self.capture.get() {
-            self.player.position_ms()
+        if self.audio_has_media() && !self.capture.get() {
+            self.audio_position_ms()
         } else {
             self.play.borrow().shown_position
         }
@@ -925,7 +1262,7 @@ impl Window {
     /// Hidden and paused for HIDDEN_PAUSED_EXIT: save and exit. Hidden and
     /// playing, or visible: keep running.
     fn check_hidden_idle(&self) {
-        let hidden_paused = !self.win.is_visible() && !self.player.is_playing();
+        let hidden_paused = !self.win.is_visible() && !self.audio_playing();
         if !hidden_paused {
             self.hidden_paused_since.set(None);
             return;
@@ -946,7 +1283,7 @@ impl Window {
     }
 
     fn sync_inhibit(&self) {
-        let playing = self.player.is_playing();
+        let playing = self.audio_playing();
         self.inhibit.set_playing(playing);
         self.win.set_hide_on_close(playing);
     }
@@ -958,7 +1295,7 @@ impl Window {
             return;
         }
         self.check_hidden_idle();
-        let events = self.player.poll();
+        let events = self.audio_poll();
         for event in events {
             match event {
                 Event::Eos => self.on_eos(),
@@ -966,10 +1303,10 @@ impl Window {
                 Event::Duration(ms) => self.note_duration(ms),
             }
         }
-        if self.player.is_playing() {
-            let position = self.player.position_ms();
+        if self.audio_playing() {
+            let position = self.audio_position_ms();
             self.play.borrow_mut().shown_position = position;
-            if let Some(duration) = self.player.duration_ms() {
+            if let Some(duration) = self.audio_duration_ms() {
                 self.note_duration(duration);
             }
             if self.play.borrow().last_flush.elapsed() >= playback::POSITION_FLUSH_EVERY {
@@ -979,7 +1316,7 @@ impl Window {
             if let Some(until) = until {
                 if Instant::now() >= until {
                     self.play.borrow_mut().sleep_until = None;
-                    self.np_sleep.set_label("Sleep");
+                    self.set_np_sleep("Sleep");
                     self.toast("Sleep timer");
                     self.user_pause();
                     return;
@@ -1012,9 +1349,9 @@ impl Window {
         let _ = self
             .store
             .record(episode.id, Transport::End, from_queue, speed);
-        self.player.pause();
+        self.audio_pause();
         self.play.borrow_mut().sleep_at_end = false;
-        self.np_sleep.set_label("Sleep");
+        self.set_np_sleep("Sleep");
         let next = self
             .store
             .complete_and_next(episode.id, from_queue, sleep_at_end)
@@ -1243,19 +1580,26 @@ impl Window {
     }
 
     fn open_now_playing(&self) {
+        self.ensure_now_playing();
+        let Some(page) = self.np_page.borrow().clone() else {
+            return;
+        };
         let tag = self.nav.visible_page().and_then(|page| page.tag());
         if tag.as_deref() != Some("now-playing") {
-            self.nav.push(&self.np_page);
+            self.nav.push(&page);
         }
         self.fill_chapters();
         self.maybe_render_blur();
     }
 
     fn fill_chapters(&self) {
-        clear(&self.np_chapters);
+        let Some(np) = self.np() else {
+            return;
+        };
+        clear(&np.chapters);
         let Some(episode) = self.play.borrow().episode.clone() else {
-            self.np_chapters_label.set_visible(false);
-            self.np_chapters.set_visible(false);
+            np.chapters_label.set_visible(false);
+            np.chapters.set_visible(false);
             return;
         };
         let chapters = self.store.chapters(episode.id).unwrap_or_default();
@@ -1273,11 +1617,11 @@ impl Window {
             label.set_margin_end(12);
             row.set_child(Some(&label));
             row.set_widget_name(&chapter.start_ms.to_string());
-            self.np_chapters.append(&row);
+            np.chapters.append(&row);
         }
         let has = !chapters.is_empty();
-        self.np_chapters_label.set_visible(has);
-        self.np_chapters.set_visible(has);
+        np.chapters_label.set_visible(has);
+        np.chapters.set_visible(has);
     }
 
     fn attach_local_chapters(&self, episode: &Episode) {
@@ -1352,18 +1696,18 @@ impl Window {
                 if label == "End of episode" {
                     this.play.borrow_mut().sleep_at_end = true;
                     this.play.borrow_mut().sleep_until = None;
-                    this.np_sleep.set_label("End");
+                    this.set_np_sleep("End");
                     this.toast("Will pause at the end of this episode");
                 } else if let Some(minutes) = *minutes {
                     this.play.borrow_mut().sleep_at_end = false;
                     this.play.borrow_mut().sleep_until =
                         Some(Instant::now() + Duration::from_secs(minutes * 60));
-                    this.np_sleep.set_label(&format!("{minutes} min"));
+                    this.set_np_sleep(&format!("{minutes} min"));
                     this.toast(&format!("Sleep timer: {minutes} minutes"));
                 } else {
                     this.play.borrow_mut().sleep_at_end = false;
                     this.play.borrow_mut().sleep_until = None;
-                    this.np_sleep.set_label("Sleep");
+                    this.set_np_sleep("Sleep");
                     this.toast("Sleep timer off");
                 }
                 let _ = index;
@@ -1436,7 +1780,7 @@ impl Window {
         let this = self.rc();
         keep.connect_active_notify(move |row| {
             let _ = this.store.set_keep_streams_enabled(row.is_active());
-            if row.is_active() && this.player.is_playing() {
+            if row.is_active() && this.audio_playing() {
                 this.maybe_keep_stream();
             }
         });
@@ -1446,50 +1790,31 @@ impl Window {
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&page));
         dialog.set_child(Some(&toolbar));
+        let this = self.rc();
         let store = self.store.clone();
-        let this_back = back.spin.clone();
-        let this_fwd = forward.spin.clone();
-        let weak_labels = (
-            self.bar_back.clone(),
-            self.bar_fwd.clone(),
-            self.np_back.clone(),
-            self.np_fwd.clone(),
-        );
         back.spin.connect_value_changed(move |spin| {
             let _ = store.set_setting("skip_back_ms", &((spin.value() as i64) * 1000).to_string());
-            apply_skip_labels(
-                &weak_labels.0,
-                &weak_labels.2,
-                &weak_labels.1,
-                &weak_labels.3,
-                &store,
-            );
-            let _ = &this_fwd;
-            let _ = &this_back;
+            this.refresh_skip_labels();
         });
+        let this = self.rc();
         let store = self.store.clone();
-        let labels = (
-            self.bar_back.clone(),
-            self.bar_fwd.clone(),
-            self.np_back.clone(),
-            self.np_fwd.clone(),
-        );
         forward.spin.connect_value_changed(move |spin| {
             let _ = store.set_setting(
                 "skip_forward_ms",
                 &((spin.value() as i64) * 1000).to_string(),
             );
-            apply_skip_labels(&labels.0, &labels.2, &labels.1, &labels.3, &store);
+            this.refresh_skip_labels();
         });
         dialog.present(Some(&self.win));
     }
 
     fn refresh_skip_labels(&self) {
+        let np = self.np();
         apply_skip_labels(
             &self.bar_back,
-            &self.np_back,
+            np.as_ref().map(|np| &np.back),
             &self.bar_fwd,
-            &self.np_fwd,
+            np.as_ref().map(|np| &np.forward),
             &self.store,
         );
     }
@@ -1600,8 +1925,8 @@ impl Window {
         let episode = self.play.borrow().episode.clone();
         let position = self.current_position();
         let duration = episode.as_ref().and_then(|e| e.duration_ms).or_else(|| {
-            if self.player.has_media() {
-                self.player.duration_ms()
+            if self.audio_has_media() {
+                self.audio_duration_ms()
             } else {
                 None
             }
@@ -1615,35 +1940,39 @@ impl Window {
             .map(|e| e.show_title.as_str())
             .unwrap_or("");
         self.bar_title.set_text(title);
-        self.np_title.set_text(title);
         self.bar_sub.set_text(show);
-        self.np_show.set_text(show);
         self.bar_pos.set_text(&model::format_clock(position));
-        self.np_pos.set_text(&model::format_clock(position));
-        self.np_dur.set_text(
-            &duration
-                .map(model::format_clock)
-                .unwrap_or_else(|| "–".into()),
-        );
-        let playing = self.player.is_playing();
+        let playing = self.audio_playing();
         let icon = if playing {
             "media-playback-pause-symbolic"
         } else {
             "media-playback-start-symbolic"
         };
         self.bar_play.set_icon_name(icon);
-        self.np_play.set_icon_name(icon);
         self.bar_play
             .set_tooltip_text(Some(if playing { "Pause" } else { "Play" }));
-        if self.play.borrow().scrub_until <= Instant::now() {
-            let upper = duration.unwrap_or(position.max(1)).max(position).max(1) as f64;
-            self.np_scale.set_range(0.0, upper);
-            self.np_scale.set_value(position as f64);
+        let upper = duration.unwrap_or(position.max(1)).max(position).max(1) as f64;
+        let scrub = self.play.borrow().scrub_until <= Instant::now();
+        if scrub {
             self.bar_scale.set_range(0.0, upper);
             self.bar_scale.set_value(position as f64);
         }
-        self.np_speed
-            .set_label(&speed_label(self.play.borrow().speed));
+        if let Some(np) = self.np() {
+            np.title.set_text(title);
+            np.show.set_text(show);
+            np.position.set_text(&model::format_clock(position));
+            np.duration.set_text(
+                &duration
+                    .map(model::format_clock)
+                    .unwrap_or_else(|| "–".into()),
+            );
+            np.play.set_icon_name(icon);
+            if scrub {
+                np.scale.set_range(0.0, upper);
+                np.scale.set_value(position as f64);
+            }
+            np.speed.set_label(&speed_label(self.play.borrow().speed));
+        }
         self.refresh_art();
     }
 
@@ -1678,7 +2007,7 @@ impl Window {
             .and_then(|e| art::cached_art_uri(&e.image_url, &e.show_image_url))
             .unwrap_or_default();
         mpris::Snap {
-            playback: playback::playback_status_name(self.player.is_playing(), has_track).into(),
+            playback: playback::playback_status_name(self.audio_playing(), has_track).into(),
             title: episode
                 .as_ref()
                 .map(|e| e.title.clone())
@@ -1724,13 +2053,13 @@ impl Window {
                 self.app.quit();
             }
             Cmd::Play => {
-                if !self.player.is_playing() {
+                if !self.audio_playing() {
                     self.toggle_play();
                 }
             }
             Cmd::PlayPause => self.toggle_play(),
             Cmd::Pause => {
-                if self.player.is_playing() {
+                if self.audio_playing() {
                     self.user_pause();
                 }
             }
@@ -1783,7 +2112,11 @@ impl Window {
     }
 
     fn show_hits(&self, hits: Vec<ItunesHit>) {
-        clear(&self.search_results);
+        self.ensure_subscribe();
+        let Some(results) = self.search_results.borrow().clone() else {
+            return;
+        };
+        clear(&results);
         if hits.is_empty() {
             self.toast("No podcasts found");
         }
@@ -1818,7 +2151,7 @@ impl Window {
             text.append(&author);
             box_.append(&text);
             row.set_child(Some(&box_));
-            self.search_results.append(&row);
+            results.append(&row);
         }
         *self.hits.borrow_mut() = hits;
     }
@@ -1855,7 +2188,7 @@ impl Window {
     }
 
     fn capture_ready(&self) -> bool {
-        if !self.art.is_idle() {
+        if !self.deferred_art.borrow().is_empty() || !self.art.is_idle() {
             return false;
         }
         let view = std::env::var("LYTT_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
@@ -1873,8 +2206,11 @@ impl Window {
         if !have {
             return true;
         }
-        let width = self.np_overlay.width();
-        let height = self.np_overlay.height();
+        let Some(np) = self.np() else {
+            return false;
+        };
+        let width = np.overlay.width();
+        let height = np.overlay.height();
         if width < 2 || height < 2 {
             return false;
         }
@@ -1883,6 +2219,7 @@ impl Window {
     }
 
     fn capture_wait(&self, tries: u8) {
+        self.flush_deferred_art();
         self.drain_art();
         if tries < 80 && !self.capture_ready() {
             let this = self.rc();
@@ -1962,34 +2299,41 @@ impl Window {
 
     fn refresh_art(&self) {
         let url = self.current_art_url();
-        if self.bound_art.borrow().as_deref() == url.as_deref() {
-            self.maybe_render_blur();
-            return;
+        let same = self.bound_art.borrow().as_deref() == url.as_deref();
+        if !same {
+            *self.bound_art.borrow_mut() = url.clone();
+            let previous = self
+                .large_art
+                .borrow()
+                .as_ref()
+                .map(|(loaded, _)| loaded.clone());
+            if previous.as_deref() != url.as_deref() {
+                *self.large_art.borrow_mut() = None;
+                *self.blur_key.borrow_mut() = None;
+            }
+            let _thumb = self.art.request(
+                &self.bar_cover,
+                &self.bar_fallback,
+                url.as_deref(),
+                art::THUMB_PX,
+            );
         }
-        *self.bound_art.borrow_mut() = url.clone();
-        let previous = self
+        // The now-playing page is built on first open, after the bar cover.
+        let large_loaded = self
             .large_art
             .borrow()
             .as_ref()
             .map(|(loaded, _)| loaded.clone());
-        if previous.as_deref() != url.as_deref() {
-            *self.large_art.borrow_mut() = None;
-            *self.blur_key.borrow_mut() = None;
-        }
-        let large = self.art.request(
-            &self.np_cover,
-            &self.np_fallback,
-            url.as_deref(),
-            art::LARGE_PX,
-        );
-        let _thumb = self.art.request(
-            &self.bar_cover,
-            &self.bar_fallback,
-            url.as_deref(),
-            art::THUMB_PX,
-        );
-        if let (Some(url), Some(texture)) = (url.clone(), large) {
-            *self.large_art.borrow_mut() = Some((url, texture));
+        if self.np().is_some() && large_loaded.as_deref() != url.as_deref() {
+            if let Some(np) = self.np() {
+                if let (Some(loaded), Some(texture)) = (
+                    url.clone(),
+                    self.art
+                        .request(&np.cover, &np.fallback, url.as_deref(), art::LARGE_PX),
+                ) {
+                    *self.large_art.borrow_mut() = Some((loaded, texture));
+                }
+            }
         }
         if self.current_art_url().is_none() {
             self.clear_blur();
@@ -2024,17 +2368,20 @@ impl Window {
     }
 
     fn maybe_render_blur(&self) {
+        let Some(np) = self.np() else {
+            return;
+        };
         if !self.store.blur_enabled() {
             if self.blur_key.borrow().is_some()
-                || self.np_blur_a.paintable().is_some()
-                || self.np_blur_b.paintable().is_some()
+                || np.blur_a.paintable().is_some()
+                || np.blur_b.paintable().is_some()
             {
                 self.clear_blur();
             }
             return;
         }
         let Some(url) = self.current_art_url() else {
-            if self.np_blur_a.paintable().is_some() || self.np_blur_b.paintable().is_some() {
+            if np.blur_a.paintable().is_some() || np.blur_b.paintable().is_some() {
                 self.clear_blur();
             }
             return;
@@ -2048,8 +2395,8 @@ impl Window {
         else {
             return;
         };
-        let width = self.np_overlay.width();
-        let height = self.np_overlay.height();
+        let width = np.overlay.width();
+        let height = np.overlay.height();
         if width < 2 || height < 2 {
             return;
         }
@@ -2072,14 +2419,19 @@ impl Window {
         if let Some(anim) = self.blur_anim.borrow_mut().take() {
             anim.pause();
         }
-        self.np_blur_a.set_paintable(None::<&gtk::gdk::Texture>);
-        self.np_blur_b.set_paintable(None::<&gtk::gdk::Texture>);
-        self.np_blur_a.set_opacity(0.0);
-        self.np_blur_b.set_opacity(0.0);
+        if let Some(np) = self.np() {
+            np.blur_a.set_paintable(None::<&gtk::gdk::Texture>);
+            np.blur_b.set_paintable(None::<&gtk::gdk::Texture>);
+            np.blur_a.set_opacity(0.0);
+            np.blur_b.set_opacity(0.0);
+        }
         *self.blur_key.borrow_mut() = None;
     }
 
     fn crossfade_blur(&self, texture: &gtk::gdk::Texture) {
+        let Some(np) = self.np() else {
+            return;
+        };
         self.blur_gen.set(self.blur_gen.get().wrapping_add(1));
         let generation = self.blur_gen.get();
         if let Some(anim) = self.blur_anim.borrow_mut().take() {
@@ -2087,9 +2439,9 @@ impl Window {
         }
         let use_b = !self.blur_on_b.get();
         let (incoming, outgoing) = if use_b {
-            (&self.np_blur_b, &self.np_blur_a)
+            (np.blur_b.clone(), np.blur_a.clone())
         } else {
-            (&self.np_blur_a, &self.np_blur_b)
+            (np.blur_a.clone(), np.blur_b.clone())
         };
         incoming.set_paintable(Some(texture));
         let animate = gtk::Settings::default()
@@ -2116,7 +2468,7 @@ impl Window {
             inc.set_opacity(value);
             out.set_opacity(1.0 - value);
         });
-        let anim = adw::TimedAnimation::new(&self.np_overlay, 0.0, 1.0, 500, target);
+        let anim = adw::TimedAnimation::new(&np.overlay, 0.0, 1.0, 500, target);
         anim.set_easing(adw::Easing::EaseOutCubic);
         let weak_done = Rc::downgrade(&self.rc());
         let out_done = outgoing.clone();
@@ -2135,7 +2487,7 @@ impl Window {
         *self.blur_anim.borrow_mut() = Some(anim);
     }
 
-    fn show_row(&self, show: &Show) -> gtk::ListBoxRow {
+    fn show_row(&self, show: &Show, index: usize) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(&format!("s{}", show.id));
         let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -2149,8 +2501,13 @@ impl Window {
         } else {
             Some(show.image_url.as_str())
         };
-        self.art
-            .request(&cover.picture, &cover.placeholder, url, art::THUMB_PX);
+        self.request_row_art(
+            &cover.picture,
+            &cover.placeholder,
+            url,
+            art::THUMB_PX,
+            index,
+        );
         box_.append(&cover.root);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
@@ -2350,6 +2707,7 @@ fn player_bar() -> Bar {
     }
 }
 
+#[derive(Clone)]
 struct NowPlaying {
     title: gtk::Label,
     show: gtk::Label,
@@ -2501,6 +2859,26 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
             overlay,
         },
     )
+}
+
+fn build_subscribe_dialog() -> (adw::Dialog, gtk::ListBox) {
+    let dialog = subscribe_dialog();
+    let search_results = gtk::ListBox::new();
+    search_results.add_css_class("boxed-list");
+    search_results.set_selection_mode(gtk::SelectionMode::None);
+    if let Some(slot) = dialog
+        .child()
+        .and_then(|widget| find_named(&widget, "search-results"))
+    {
+        if let Some(parent) = slot.parent() {
+            let scroll = gtk::ScrolledWindow::new();
+            scroll.set_vexpand(true);
+            scroll.set_min_content_height(160);
+            scroll.set_child(Some(&search_results));
+            replace_child(&parent, &slot, &scroll);
+        }
+    }
+    (dialog, search_results)
 }
 
 fn subscribe_dialog() -> adw::Dialog {
@@ -2668,21 +3046,25 @@ fn spin_row(title: &str, seconds: i64) -> SpinRow {
 
 fn apply_skip_labels(
     bar_back: &gtk::Button,
-    np_back: &gtk::Button,
+    np_back: Option<&gtk::Button>,
     bar_fwd: &gtk::Button,
-    np_fwd: &gtk::Button,
+    np_fwd: Option<&gtk::Button>,
     store: &Store,
 ) {
     let back = store.skip_back_ms() / 1000;
     let forward = store.skip_forward_ms() / 1000;
     bar_back.set_label(&format!("−{back}"));
-    np_back.set_label(&format!("−{back}"));
     bar_fwd.set_label(&format!("+{forward}"));
-    np_fwd.set_label(&format!("+{forward}"));
     bar_back.set_tooltip_text(Some(&format!("Skip back {back} seconds")));
-    np_back.set_tooltip_text(Some(&format!("Skip back {back} seconds")));
     bar_fwd.set_tooltip_text(Some(&format!("Skip forward {forward} seconds")));
-    np_fwd.set_tooltip_text(Some(&format!("Skip forward {forward} seconds")));
+    if let Some(np_back) = np_back {
+        np_back.set_label(&format!("−{back}"));
+        np_back.set_tooltip_text(Some(&format!("Skip back {back} seconds")));
+    }
+    if let Some(np_fwd) = np_fwd {
+        np_fwd.set_label(&format!("+{forward}"));
+        np_fwd.set_tooltip_text(Some(&format!("Skip forward {forward} seconds")));
+    }
 }
 
 fn speed_label(speed: f64) -> String {
@@ -2750,46 +3132,13 @@ fn libc_sigterm() -> i32 {
     15
 }
 
-// The subscribe and search buttons are named widgets. Wire them once the
-// dialog exists by walking from Window::new via a second pass.
 impl Window {
-    fn wire_subscribe(&self) {
-        let Some(child) = self.subscribe_dialog.child() else {
+    fn search_itunes(&self) {
+        self.ensure_subscribe();
+        let Some(dialog) = self.subscribe_dialog.borrow().clone() else {
             return;
         };
-        let this = self.rc();
-        if let Some(button) = find_named(&child, "subscribe").and_downcast::<gtk::Button>() {
-            let this = this.clone();
-            button.connect_clicked(move |_| {
-                let url = this
-                    .subscribe_dialog
-                    .child()
-                    .as_ref()
-                    .and_then(|w| find_named(w, "feed-url"))
-                    .and_downcast::<gtk::Entry>()
-                    .map(|entry| entry.text().to_string())
-                    .unwrap_or_default();
-                this.subscribe_feed(&url, "", "");
-            });
-        }
-        if let Some(button) = find_named(&child, "itunes-go").and_downcast::<gtk::Button>() {
-            button.connect_clicked(move |_| this.search_itunes());
-        }
-        if let Some(entry) = find_named(&child, "itunes-search").and_downcast::<gtk::SearchEntry>()
-        {
-            let this = self.rc();
-            entry.connect_activate(move |_| this.search_itunes());
-        }
-        let this = self.rc();
-        self.np_chapters.connect_row_activated(move |_, row| {
-            if let Ok(ms) = row.widget_name().parse::<i64>() {
-                this.seek_to(ms);
-            }
-        });
-    }
-
-    fn search_itunes(&self) {
-        let Some(child) = self.subscribe_dialog.child() else {
+        let Some(child) = dialog.child() else {
             return;
         };
         let Some(entry) = find_named(&child, "itunes-search").and_downcast::<gtk::SearchEntry>()
