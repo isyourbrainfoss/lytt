@@ -46,16 +46,16 @@ The owner asked to put cover images in both places (the lists and Now playing), 
 
 | File | sha256 |
 |---|---|
-| `src/art.rs` | `0641b4e870a9aaff123bdd4f3b93eee8e75a115cdc7150dba07f54e9437061d9` |
+| `src/art.rs` | `812e6dd9b485dda878b98cb41c7ee1c9a996c4899cd69b08568f2d0b89008039` |
 | `src/covers.rs` | `c36066abda241b353a53ccaf34c6260cdb19b034d694fb95c46eea41c6e59f0e` |
 | `src/style.css` | `cf27b64def3113fb34cfe4ff4d6f73dc11f5dbf42daf000fdb6041097fd7c6e5` |
-| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
+| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
 | `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
 | `src/net.rs` | `2545872437be128b272fa3a4317fc6019d4b42b3b8cf1e57b9b38dbe1d2729fa` |
 | `data/demo/news.png` | `cc996687a57540703c4faf709b3205ba3f2015b54aa613657990ba9ed1954cf4` |
 | `data/demo/harbour.png` | `3aaec435d53ed913ba3596e2c29f088d9b2f8aa39f790c2a81cf8c1decd3cad0` |
 | `data/demo/home.png` | `8f74e6801732507a9064a2cf2cc986953b668473141ae60f0d2d10b55a13a800` |
-| `README.md` | `4c29ceaef323135229357ec198ef6ccaac24b183a10fa979162de65173eefc5c` |
+| `README.md` | `d2a8f0b0c56708afb871cccc6c2ac5f956ab2fa41b671d61c958355343c5e296` |
 
 ### Off switch
 
@@ -89,7 +89,7 @@ GNOME Podcasts requires GTK 4.15.3 and libadwaita 1.8, which is outside the GNOM
 | File | sha256 |
 |---|---|
 | `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `README.md` | `4c29ceaef323135229357ec198ef6ccaac24b183a10fa979162de65173eefc5c` |
+| `README.md` | `d2a8f0b0c56708afb871cccc6c2ac5f956ab2fa41b671d61c958355343c5e296` |
 | `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `f7fc35b2daf688c609fbded6406d94c152425d9d2fe14e1ad929b30747b445dc` |
 
 ### Off switch
@@ -112,7 +112,7 @@ The UI writes the position every 3 seconds while audio is moving, and on pause, 
 
 An episode becomes played when the position is past 0 and either it has reached 95% of the duration or 30 seconds remain, whichever comes first. Episodes of 30 seconds or less use only the 95% mark. An unknown duration is marked only when the stream ends. Pressing play does not mark it played. Seeking backwards does not clear the played flag.
 
-When a queue item reaches the end, it is removed from the queue and the next item starts, unless the sleep timer was set to the end of the episode. Finishing an episode with nothing after it keeps that episode as now-playing, paused at the end, so the next launch still opens it.
+When a queue item reaches the end, it is removed from the queue and the next item starts, unless the sleep timer was set to the end of the episode. Finishing an episode with nothing after it keeps that episode as now-playing, paused at the end, so the next launch still opens it. Playing an episode that is marked played, or whose saved position is already in the played zone (95 % or the last 30 s) or past the end, starts from 0 (`playback::resume_position`), so replaying it does not end at once.
 
 ### Why
 
@@ -130,9 +130,9 @@ A kill between flushes must not drop the last committed position. WAL plus a ful
 
 | File | sha256 |
 |---|---|
-| `src/playback.rs` | `cd735022aa10dd10784ba1877a6413a2e14452a7896bb4d9b752b1c406fb6880` |
+| `src/playback.rs` | `a5190d6588d905aa1528da820feab57fd1eaf3b21db5e7cf504222bbc0b837e5` |
 | `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
-| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
+| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
 
 ### Off switch
 
@@ -152,7 +152,7 @@ While audio is playing, three things stay up:
 - `Application::hold()`, stored as `gio::ApplicationHoldGuard`. Dropping the guard releases the hold. gio 0.21 has no `Application::release()`.
 - The XDG desktop portal `org.freedesktop.portal.Inhibit` with flag suspend (4) only, when a session bus exists. Portal errors are ignored. The request is closed when playback pauses.
 
-The window's `hide-on-close` is true while playing, so closing the window hides it and the hold keeps the process, and the audio, alive. Pausing while the window is hidden quits. SIGINT and SIGTERM flush the position, drop the inhibit, and quit.
+The window's `hide-on-close` is true while playing, so closing the window hides it and the hold keeps the process, and the audio, alive. Pausing while the window is hidden does not quit: the process and MPRIS stay up so the lock screen, a headset or the car can press play again. After 30 minutes paused and hidden (`playback::HIDDEN_PAUSED_EXIT`) the position is flushed and the app exits. SIGINT and SIGTERM flush the position, drop the inhibit, and quit.
 
 MPRIS owns `org.mpris.MediaPlayer2.PodcastGtk` and `org.mpris.MediaPlayer2.PodcastGtk.instance<pid>`. If the session bus is missing, playback continues without MPRIS.
 
@@ -173,8 +173,8 @@ On Phosh, the device can suspend after the screen locks, which stops audio in an
 | File | sha256 |
 |---|---|
 | `src/inhibit.rs` | `8d7d474d99723847ccde54e8f5f88da08699bf50494d714de696f6d62b44aa5c` |
-| `src/mpris.rs` | `1b632cb040cf60915cb273c12b5ccd6b4bd3591370f1a168d527e9463ec827b4` |
-| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
+| `src/mpris.rs` | `a29ed152ab44978ddc751dcd8f99ae33fd3b744ea1bb35b6bbdb695bb81f37b1` |
+| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 
 ### Off switch
@@ -292,3 +292,28 @@ None needed. Install the packages and run `meson setup _build && meson compile -
 ### Rollback
 
 Nothing to roll back.
+
+## 2026-11-30 — MPRIS Next/Previous skip in time, not between episodes
+
+### What
+
+MPRIS `Next` seeks forward by the skip-forward setting (default 30 s) and `Previous` seeks back by the skip-back setting (default 10 s), inside the current episode (`playback::steering_skip_ms`). They never load another episode, and `Previous` never jumps to 0. `CanGoNext` and `CanGoPrevious` are true whenever an episode is loaded. Metadata includes `mpris:artUrl`, a `file://` URI of the cached cover (episode art, else show art; large copy, else thumbnail; only when the file already exists), republished when a cover lands in the cache.
+
+### Why
+
+The owner listens in the car. Steering-wheel and headset buttons send MPRIS Next/Previous, and AntennaPod's default of skipping in time is much more useful for podcasts than switching episodes. The queue still advances at the end of an episode.
+
+### Files
+
+- `src/playback.rs`
+- `src/mpris.rs`
+- `src/art.rs`
+- `src/window.rs`
+
+### Off switch
+
+None. Change the skip lengths in Preferences.
+
+### Rollback
+
+Revert this commit; Next/Previous then move through the queue again.
