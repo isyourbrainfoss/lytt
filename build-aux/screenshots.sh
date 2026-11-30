@@ -5,19 +5,19 @@
 #   xvfb-run -a -s "-screen 0 1920x1200x24" build-aux/screenshots.sh
 set -u
 cd "$(dirname "$0")/.."
-if [ ! -x target/debug/podcast-gtk ]; then
+if [ ! -x target/debug/lytt ]; then
   echo "Build the debug binary first: cargo build" >&2
   exit 1
 fi
 data=$(mktemp -d)
 trap 'rm -rf "$data"' EXIT
-export PODCAST_GTK_DATA_DIR="$data" GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo
+export LYTT_DATA_DIR="$data" GTK_A11Y=none GDK_BACKEND=x11 GSK_RENDERER=cairo
 mkdir -p screenshots
 status=0
 shot() {
-  PODCAST_GTK_SIZE="$1" PODCAST_GTK_CAPTURE_VIEW="$2" PODCAST_GTK_COLOR_SCHEME="$3" \
-    PODCAST_GTK_CAPTURE="screenshots/$4-$2-$3.png" \
-    timeout 40 target/debug/podcast-gtk || { echo "FAILED: $4-$2-$3" >&2; status=1; }
+  LYTT_SIZE="$1" LYTT_CAPTURE_VIEW="$2" LYTT_COLOR_SCHEME="$3" \
+    LYTT_CAPTURE="screenshots/$4-$2-$3.png" \
+    timeout 40 target/debug/lytt || { echo "FAILED: $4-$2-$3" >&2; status=1; }
 }
 views="continue queue new shows downloads now-playing"
 for scheme in light dark; do

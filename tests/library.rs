@@ -2,9 +2,9 @@
 //! Library behaviour that must hold without a display: the last episode,
 //! per-episode positions, the played threshold, the queue, and a kill.
 
-use podcast_gtk::model::{ParsedEpisode, ParsedFeed};
-use podcast_gtk::playback::Transport;
-use podcast_gtk::store::Store;
+use lytt::model::{ParsedEpisode, ParsedFeed};
+use lytt::playback::Transport;
+use lytt::store::Store;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,8 +13,7 @@ fn scratch(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path =
-        std::env::temp_dir().join(format!("podcast-gtk-{name}-{}-{nanos}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("lytt-{name}-{}-{nanos}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
     path
@@ -109,7 +108,7 @@ fn sample_library(dir: &std::path::Path) -> (Store, i64, i64) {
     let show = store
         .subscribe("https://example.com/feed.xml", "Example")
         .unwrap();
-    let feed = podcast_gtk::model::ParsedFeed {
+    let feed = lytt::model::ParsedFeed {
         title: "Example".into(),
         description: String::new(),
         site_url: String::new(),
@@ -207,7 +206,7 @@ fn queue_add_next_reorder_remove_and_persist() {
     store
         .apply_feed(
             show,
-            &podcast_gtk::model::ParsedFeed {
+            &lytt::model::ParsedFeed {
                 title: "Example".into(),
                 description: String::new(),
                 site_url: String::new(),
@@ -252,7 +251,7 @@ fn opml_import_exports_the_same_feeds() {
     let dir = scratch("opml");
     let store = Store::open(&dir).unwrap();
     let xml = include_str!("fixtures/gnome-podcasts.opml");
-    let outlines = podcast_gtk::opml::parse(xml).unwrap();
+    let outlines = lytt::opml::parse(xml).unwrap();
     for outline in &outlines {
         let id = store.subscribe(&outline.feed_url, &outline.title).unwrap();
         assert!(id > 0);
@@ -262,8 +261,8 @@ fn opml_import_exports_the_same_feeds() {
         .into_iter()
         .map(|(url, title)| (title, url, String::new()))
         .collect();
-    let xml = podcast_gtk::opml::export(&triples);
-    let again = podcast_gtk::opml::parse(&xml).unwrap();
+    let xml = lytt::opml::export(&triples);
+    let again = lytt::opml::parse(&xml).unwrap();
     let mut urls: Vec<_> = again.into_iter().map(|o| o.feed_url).collect();
     urls.sort();
     assert_eq!(

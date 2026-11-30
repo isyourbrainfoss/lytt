@@ -4,16 +4,16 @@
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use podcast_gtk::art;
-use podcast_gtk::chapters;
-use podcast_gtk::inhibit::Inhibit;
-use podcast_gtk::model::{self, Episode, ItunesHit, Show};
-use podcast_gtk::mpris::{self, Cmd};
-use podcast_gtk::net;
-use podcast_gtk::opml;
-use podcast_gtk::playback::{self, Transport};
-use podcast_gtk::player::{Event, Player, SinkPref};
-use podcast_gtk::store::Store;
+use lytt::art;
+use lytt::chapters;
+use lytt::inhibit::Inhibit;
+use lytt::model::{self, Episode, ItunesHit, Show};
+use lytt::mpris::{self, Cmd};
+use lytt::net;
+use lytt::opml;
+use lytt::playback::{self, Transport};
+use lytt::player::{Event, Player, SinkPref};
+use lytt::store::Store;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -148,7 +148,7 @@ pub struct Window {
 
 impl Window {
     pub fn new(app: &adw::Application, store: Store) -> Rc<Self> {
-        let capture = std::env::var_os("PODCAST_GTK_CAPTURE").is_some();
+        let capture = std::env::var_os("LYTT_CAPTURE").is_some();
         let (width, height) = parse_size(960, 640);
         apply_scheme();
         crate::covers::install_css();
@@ -164,7 +164,7 @@ impl Window {
         }) {
             Ok(player) => player,
             Err(err) => {
-                eprintln!("podcast-gtk: audio: {err}");
+                eprintln!("lytt: audio: {err}");
                 Player::new(SinkPref::Fake).expect("fakesink player")
             }
         };
@@ -176,7 +176,7 @@ impl Window {
             match mpris::Mpris::start(mpris_tx) {
                 Ok(mpris) => Some(mpris),
                 Err(err) => {
-                    eprintln!("podcast-gtk: MPRIS unavailable: {err}");
+                    eprintln!("lytt: MPRIS unavailable: {err}");
                     None
                 }
             }
@@ -193,11 +193,11 @@ impl Window {
             sidebar.append(&side_row(name, title, icon));
         }
         let side_header = adw::HeaderBar::new();
-        side_header.set_title_widget(Some(&gtk::Label::new(Some("Podcast GTK"))));
+        side_header.set_title_widget(Some(&gtk::Label::new(Some("Lytt"))));
         let side_toolbar = adw::ToolbarView::new();
         side_toolbar.add_top_bar(&side_header);
         side_toolbar.set_content(Some(&sidebar));
-        let side_page = adw::NavigationPage::new(&side_toolbar, "Podcast GTK");
+        let side_page = adw::NavigationPage::new(&side_toolbar, "Lytt");
         split.set_sidebar(Some(&side_page));
 
         let content_title = gtk::Label::new(Some("Continue"));
@@ -254,7 +254,7 @@ impl Window {
 
         let win = adw::ApplicationWindow::builder()
             .application(app)
-            .title("Podcast GTK")
+            .title("Lytt")
             .default_width(width)
             .default_height(height)
             .content(&toast)
@@ -377,7 +377,7 @@ impl Window {
             this.show_saved_episode(true);
             this.install_signals();
             // A download killed half-way leaves only a .part file; drop it.
-            net::remove_partials(&podcast_gtk::paths::downloads_dir());
+            net::remove_partials(&lytt::paths::downloads_dir());
         }
         this.win.present();
         let tick = this.clone();
@@ -1401,9 +1401,9 @@ impl Window {
         look.set_title("Appearance");
         let blur = adw::SwitchRow::new();
         blur.set_title("Blurred background");
-        let blur_forced = std::env::var_os("PODCAST_GTK_NO_BLUR").is_some();
+        let blur_forced = std::env::var_os("LYTT_NO_BLUR").is_some();
         if blur_forced {
-            blur.set_subtitle("Turned off by PODCAST_GTK_NO_BLUR");
+            blur.set_subtitle("Turned off by LYTT_NO_BLUR");
             blur.set_active(false);
             blur.set_sensitive(false);
         } else {
@@ -1412,7 +1412,7 @@ impl Window {
         }
         let this = self.rc();
         blur.connect_active_notify(move |row| {
-            if std::env::var_os("PODCAST_GTK_NO_BLUR").is_some() {
+            if std::env::var_os("LYTT_NO_BLUR").is_some() {
                 return;
             }
             let _ = this.store.set_blur_enabled(row.is_active());
@@ -1573,7 +1573,7 @@ impl Window {
         let dialog = adw::AlertDialog::builder()
             .heading("Keyboard shortcuts")
             .body(format!(
-                "Space    Play or pause\n−{back} / +{forward}    Skip, on the player bar\nCtrl+R    Refresh feeds\nCtrl+,    Preferences\nCtrl+Q    Quit and save the position\n\nClosing the window while audio is playing hides Podcast GTK and leaves the episode running. Pausing after that quits."
+                "Space    Play or pause\n−{back} / +{forward}    Skip, on the player bar\nCtrl+R    Refresh feeds\nCtrl+,    Preferences\nCtrl+Q    Quit and save the position\n\nClosing the window while audio is playing hides Lytt and leaves the episode running. Pausing after that quits."
             ))
             .build();
         dialog.add_response("close", "Close");
@@ -1582,14 +1582,14 @@ impl Window {
 
     fn about(&self) {
         let about = adw::AboutWindow::builder()
-            .application_name("Podcast GTK")
-            .application_icon("io.github.isyourbrainfoss.PodcastGtk")
+            .application_name("Lytt")
+            .application_icon("io.github.isyourbrainfoss.Lytt")
             .developer_name("Isyour Brainfoss")
             .version(env!("CARGO_PKG_VERSION"))
             .license_type(gtk::License::Gpl30)
             .comments("Remembers the episode and the position, and keeps a listening queue. The blurred Now playing backdrop is inspired by Gelly.")
-            .website("https://github.com/isyourbrainfoss/podcast-gtk")
-            .issue_url("https://github.com/isyourbrainfoss/podcast-gtk/issues")
+            .website("https://github.com/isyourbrainfoss/lytt")
+            .issue_url("https://github.com/isyourbrainfoss/lytt/issues")
             .copyright("© 2026 Isyour Brainfoss")
             .transient_for(&self.win)
             .build();
@@ -1697,7 +1697,7 @@ impl Window {
             has_track,
             track: episode
                 .as_ref()
-                .map(|e| format!("/org/mpris/MediaPlayer2/PodcastGtk/Episode{}", e.id))
+                .map(|e| format!("/io/github/isyourbrainfoss/Lytt/Episode{}", e.id))
                 .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".into()),
         }
     }
@@ -1833,7 +1833,7 @@ impl Window {
         if let Some(settings) = gtk::Settings::default() {
             settings.set_gtk_enable_animations(false);
         }
-        let view = std::env::var("PODCAST_GTK_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
+        let view = std::env::var("LYTT_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
         let this = self.rc();
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
             if view == "now-playing" {
@@ -1858,7 +1858,7 @@ impl Window {
         if !self.art.is_idle() {
             return false;
         }
-        let view = std::env::var("PODCAST_GTK_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
+        let view = std::env::var("LYTT_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
         if view != "now-playing" || !self.store.blur_enabled() {
             return true;
         }
@@ -1923,7 +1923,7 @@ impl Window {
                 this.win.height() as f64,
             );
             let Some(node) = snapshot.to_node() else {
-                eprintln!("podcast-gtk: screenshot has no render node");
+                eprintln!("lytt: screenshot has no render node");
                 this.win.close();
                 return;
             };
@@ -1942,15 +1942,14 @@ impl Window {
                 content.height() as f32,
             );
             let Some(renderer) = this.win.renderer() else {
-                eprintln!("podcast-gtk: no renderer");
+                eprintln!("lytt: no renderer");
                 this.win.close();
                 return;
             };
             let texture = renderer.render_texture(&node, Some(&rect));
-            let path =
-                std::env::var("PODCAST_GTK_CAPTURE").unwrap_or_else(|_| "screenshot.png".into());
+            let path = std::env::var("LYTT_CAPTURE").unwrap_or_else(|_| "screenshot.png".into());
             if let Err(err) = texture.save_to_png(&path) {
-                eprintln!("podcast-gtk: save screenshot: {err}");
+                eprintln!("lytt: save screenshot: {err}");
             }
             this.win.close();
         });
@@ -2201,7 +2200,7 @@ fn has_local_file(episode: &Episode) -> bool {
 /// Worker-thread body of a download. The episode is only marked downloaded
 /// after `net::download_to` has renamed a complete file into place.
 fn run_download(store: &Store, tx: &Sender<Work>, episode: &Episode, quiet: bool) {
-    let dir = podcast_gtk::paths::downloads_dir();
+    let dir = lytt::paths::downloads_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
         if !quiet {
             let _ = tx.send(Work::Toast(err.to_string()));
@@ -2234,7 +2233,7 @@ fn run_download(store: &Store, tx: &Sender<Work>, episode: &Episode, quiet: bool
         }
         Err(err) => {
             if quiet {
-                eprintln!("podcast-gtk: keep stream {}: {err}", episode.id);
+                eprintln!("lytt: keep stream {}: {err}", episode.id);
             } else {
                 let _ = tx.send(Work::Toast(err));
             }
@@ -2595,7 +2594,7 @@ fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
     let status = adw::StatusPage::new();
     status.set_title("Nothing here");
     status.set_description(Some(empty));
-    status.set_icon_name(Some("io.github.isyourbrainfoss.PodcastGtk-symbolic"));
+    status.set_icon_name(Some("io.github.isyourbrainfoss.Lytt-symbolic"));
     let clamp = adw::Clamp::new();
     clamp.set_maximum_size(720);
     clamp.set_margin_top(12);
@@ -2647,7 +2646,7 @@ fn app_menu() -> gio::Menu {
     menu.append(Some("Export OPML"), Some("win.export-opml"));
     menu.append(Some("Preferences"), Some("win.preferences"));
     menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
-    menu.append(Some("About Podcast GTK"), Some("win.about"));
+    menu.append(Some("About Lytt"), Some("win.about"));
     menu.append(Some("Quit"), Some("win.quit"));
     menu
 }
@@ -2695,7 +2694,7 @@ fn speed_label(speed: f64) -> String {
 }
 
 fn parse_size(default_w: i32, default_h: i32) -> (i32, i32) {
-    let Ok(raw) = std::env::var("PODCAST_GTK_SIZE") else {
+    let Ok(raw) = std::env::var("LYTT_SIZE") else {
         return (default_w, default_h);
     };
     let mut parts = raw.split('x');
@@ -2711,7 +2710,7 @@ fn parse_size(default_w: i32, default_h: i32) -> (i32, i32) {
 }
 
 fn apply_scheme() {
-    let Ok(scheme) = std::env::var("PODCAST_GTK_COLOR_SCHEME") else {
+    let Ok(scheme) = std::env::var("LYTT_COLOR_SCHEME") else {
         return;
     };
     let manager = adw::StyleManager::default();

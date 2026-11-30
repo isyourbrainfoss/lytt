@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: CC0-1.0 -->
 <component type="desktop-application">
-  <id>io.github.isyourbrainfoss.PodcastGtk</id>
+  <id>io.github.isyourbrainfoss.Lytt</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <name>Podcast GTK</name>
+  <name>Lytt</name>
   <summary>Podcast player that remembers your place and keeps a queue</summary>
   <developer id="io.github.isyourbrainfoss">
     <name>Isyour Brainfoss</name>
@@ -23,10 +23,10 @@
       <li>MPRIS so the lock screen and Bluetooth controls can drive playback</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.isyourbrainfoss.PodcastGtk.desktop</launchable>
-  <url type="homepage">https://github.com/isyourbrainfoss/podcast-gtk</url>
-  <url type="bugtracker">https://github.com/isyourbrainfoss/podcast-gtk/issues</url>
-  <url type="vcs-browser">https://github.com/isyourbrainfoss/podcast-gtk</url>
+  <launchable type="desktop-id">io.github.isyourbrainfoss.Lytt.desktop</launchable>
+  <url type="homepage">https://github.com/isyourbrainfoss/lytt</url>
+  <url type="bugtracker">https://github.com/isyourbrainfoss/lytt/issues</url>
+  <url type="vcs-browser">https://github.com/isyourbrainfoss/lytt</url>
   <content_rating type="oars-1.1"/>
   <requires>
     <display_length compare="ge">360</display_length>
@@ -43,21 +43,21 @@
   <screenshots>
     <screenshot type="default">
       <caption>New episodes and the player bar on a phone</caption>
-      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/phone-360x720-new-light.png</image>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/lytt/main/screenshots/phone-360x720-new-light.png</image>
     </screenshot>
     <screenshot>
       <caption>Now playing, with chapters</caption>
-      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/phone-360x720-now-playing-light.png</image>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/lytt/main/screenshots/phone-360x720-now-playing-light.png</image>
     </screenshot>
     <screenshot>
       <caption>Listening queue on the desktop</caption>
-      <image>https://raw.githubusercontent.com/isyourbrainfoss/podcast-gtk/main/screenshots/desktop-1280x800-queue-light.png</image>
+      <image>https://raw.githubusercontent.com/isyourbrainfoss/lytt/main/screenshots/desktop-1280x800-queue-light.png</image>
     </screenshot>
   </screenshots>
   <releases>
     <release version="0.1.0" date="2026-11-30">
       <description>
-        <p>First version: durable playback position, a persisted queue, and an adaptive library.</p>
+        <p>First release.</p>
       </description>
     </release>
   </releases>

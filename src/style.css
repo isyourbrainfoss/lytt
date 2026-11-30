@@ -1,4 +1,4 @@
-/* Podcast GTK application styles. GTK 4.12 / libadwaita 1.5.
+/* Lytt application styles. GTK 4.12 / libadwaita 1.5.
    No color-mix(), no :root variables, no .dimmed (use .dim-label). */
 
 .cover-tile {

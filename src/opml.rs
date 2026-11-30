@@ -51,9 +51,7 @@ pub fn export(shows: &[(String, String, String)]) -> String {
     let _ = writer.write_event(Event::Start(opml));
     let _ = writer.write_event(Event::Start(BytesStart::new("head")));
     let _ = writer.write_event(Event::Start(BytesStart::new("title")));
-    let _ = writer.write_event(Event::Text(quick_xml::events::BytesText::new(
-        "Podcast GTK",
-    )));
+    let _ = writer.write_event(Event::Text(quick_xml::events::BytesText::new("Lytt")));
     let _ = writer.write_event(Event::End(BytesEnd::new("title")));
     let _ = writer.write_event(Event::End(BytesEnd::new("head")));
     let _ = writer.write_event(Event::Start(BytesStart::new("body")));

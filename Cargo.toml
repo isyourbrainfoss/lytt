@@ -1,5 +1,5 @@
 [package]
-name = "podcast-gtk"
+name = "lytt"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
@@ -28,7 +28,7 @@ gst = { package = "gstreamer", version = "0.24", optional = true }
 zbus = { version = "5", features = ["blocking"], optional = true }
 
 [[bin]]
-name = "podcast-gtk"
+name = "lytt"
 path = "src/main.rs"
 required-features = ["ui"]
 

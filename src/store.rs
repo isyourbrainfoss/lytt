@@ -601,9 +601,9 @@ impl Store {
     }
 
     /// Blurred now-playing backdrop. On unless the preference is `0` or
-    /// `PODCAST_GTK_NO_BLUR` is set. The environment variable wins.
+    /// `LYTT_NO_BLUR` is set. The environment variable wins.
     pub fn blur_enabled(&self) -> bool {
-        if std::env::var_os("PODCAST_GTK_NO_BLUR").is_some() {
+        if std::env::var_os("LYTT_NO_BLUR").is_some() {
             return false;
         }
         match self.setting("blur_background") {
@@ -887,6 +887,86 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
     Ok(())
 }
 
+/// Move a Podcast GTK data directory to `new_dir` when Lytt has no directory yet.
+///
+/// Renames `podcast-gtk.db`, `podcast-gtk.db-wal` and `podcast-gtk.db-shm` to
+/// `lytt.db` (and the same suffixes). Episode `local_path` values that sit
+/// inside the old directory are rewritten to the new one. Returns whether a
+/// directory was moved. A later call is a no-op once `new_dir` exists, except
+/// when the database file still has the old name (a move that stopped halfway).
+pub fn migrate_legacy_library(new_dir: &Path, legacy_dir: &Path) -> Result<bool> {
+    if new_dir.exists() {
+        let stale = new_dir.join(crate::paths::LEGACY_DB_FILE);
+        if stale.exists() {
+            rename_legacy_db(new_dir)?;
+            rewrite_download_paths(&new_dir.join(crate::paths::DB_FILE), legacy_dir, new_dir)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if !legacy_dir.is_dir() {
+        return Ok(false);
+    }
+    if let Some(parent) = new_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(legacy_dir, new_dir).map_err(|e| e.to_string())?;
+    rename_legacy_db(new_dir)?;
+    rewrite_download_paths(&new_dir.join(crate::paths::DB_FILE), legacy_dir, new_dir)?;
+    Ok(true)
+}
+
+fn rename_legacy_db(dir: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let from = dir.join(format!("{}{suffix}", crate::paths::LEGACY_DB_FILE));
+        let to = dir.join(format!("{}{suffix}", crate::paths::DB_FILE));
+        if from.exists() {
+            std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite absolute download paths after the data directory itself has moved.
+fn rewrite_download_paths(db: &Path, legacy_dir: &Path, new_dir: &Path) -> Result<()> {
+    if !db.is_file() {
+        return Ok(());
+    }
+    let from = path_prefix(legacy_dir);
+    let to = path_prefix(new_dir);
+    if from.is_empty() || from == to {
+        return Ok(());
+    }
+    let conn = Connection::open(db).map_err(|e| e.to_string())?;
+    let has_episodes: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'episodes'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !has_episodes {
+        return Ok(());
+    }
+    // Prefix match without LIKE, so `_` and `%` in a path are literal.
+    conn.execute(
+        "UPDATE episodes \
+         SET local_path = ?2 || substr(local_path, length(?1) + 1) \
+         WHERE local_path = ?1 \
+            OR substr(local_path, 1, length(?1) + 1) = ?1 || '/'",
+        params![from, to],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn path_prefix(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.trim_end_matches('/').to_string()
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -902,7 +982,7 @@ mod tests {
     #[test]
     fn adds_image_url_when_an_older_database_has_no_column() {
         let dir = std::env::temp_dir().join(format!(
-            "podcast-gtk-migrate-art-{}-{}",
+            "lytt-migrate-art-{}-{}",
             std::process::id(),
             unix_now()
         ));
@@ -977,5 +1057,111 @@ mod tests {
         assert_eq!(episode.image_url, "https://example.com/ep.jpg");
         assert_eq!(episode.show_image_url, "https://example.com/art.jpg");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_a_podcast_gtk_library_and_rewrites_download_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "lytt-migrate-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("podcast-gtk");
+        let downloads = legacy.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let episode = downloads.join("ep.mp3");
+        std::fs::write(&episode, b"audio").unwrap();
+        let db_path = legacy.join(crate::paths::LEGACY_DB_FILE);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE episodes (
+                    id INTEGER PRIMARY KEY,
+                    local_path TEXT
+                );",
+            )
+            .unwrap();
+            let kept = episode.to_string_lossy().to_string();
+            let other = base.join("unrelated").join("podcast-gtk").join("nope.mp3");
+            conn.execute(
+                "INSERT INTO episodes (id, local_path) VALUES (1, ?1), (2, ?2), (3, NULL)",
+                params![kept, other.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+        // Sidecars are renamed with the database. Opening SQLite afterwards may
+        // checkpoint a real WAL, so this checks the rename itself.
+        std::fs::write(legacy.join("podcast-gtk.db-wal"), b"wal").unwrap();
+        std::fs::write(legacy.join("podcast-gtk.db-shm"), b"shm").unwrap();
+        let staging = base.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::rename(&legacy, &staging).unwrap();
+        // Put the directory back under its legacy name after proving the rename
+        // helper, then run the full move.
+        rename_legacy_db(&staging).unwrap();
+        assert!(staging.join("lytt.db").is_file());
+        assert_eq!(std::fs::read(staging.join("lytt.db-wal")).unwrap(), b"wal");
+        assert_eq!(std::fs::read(staging.join("lytt.db-shm")).unwrap(), b"shm");
+        assert!(!staging.join("podcast-gtk.db").exists());
+        std::fs::rename(staging.join("lytt.db"), staging.join("podcast-gtk.db")).unwrap();
+        std::fs::rename(
+            staging.join("lytt.db-wal"),
+            staging.join("podcast-gtk.db-wal"),
+        )
+        .unwrap();
+        std::fs::rename(
+            staging.join("lytt.db-shm"),
+            staging.join("podcast-gtk.db-shm"),
+        )
+        .unwrap();
+        std::fs::rename(&staging, &legacy).unwrap();
+
+        let new_dir = base.join("lytt");
+        assert!(migrate_legacy_library(&new_dir, &legacy).unwrap());
+        assert!(!legacy.exists());
+        assert!(new_dir.join("lytt.db").is_file());
+        assert!(!new_dir.join("podcast-gtk.db").exists());
+        assert!(!new_dir.join("podcast-gtk.db-wal").exists());
+        assert!(!new_dir.join("podcast-gtk.db-shm").exists());
+        // A second call does not move anything and does not need the old directory.
+        assert!(!migrate_legacy_library(&new_dir, &legacy).unwrap());
+
+        let conn = Connection::open(new_dir.join("lytt.db")).unwrap();
+        let moved: String = conn
+            .query_row("SELECT local_path FROM episodes WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let expected = new_dir.join("downloads").join("ep.mp3");
+        assert_eq!(moved, expected.to_string_lossy());
+        assert!(expected.is_file());
+        let untouched: String = conn
+            .query_row("SELECT local_path FROM episodes WHERE id = 2", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(untouched.contains("unrelated"));
+        assert!(!untouched.contains("/lytt/"));
+        let missing: Option<String> = conn
+            .query_row("SELECT local_path FROM episodes WHERE id = 3", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(missing.is_none());
+
+        let blocked = base.join("blocked");
+        std::fs::create_dir_all(blocked.join("lytt")).unwrap();
+        let still = blocked.join("podcast-gtk");
+        std::fs::create_dir_all(&still).unwrap();
+        std::fs::write(still.join("keep"), b"k").unwrap();
+        assert!(!migrate_legacy_library(&blocked.join("lytt"), &still).unwrap());
+        assert!(still.join("keep").is_file());
+
+        let absent = base.join("no-such-legacy");
+        let fresh = base.join("fresh-lytt");
+        assert!(!migrate_legacy_library(&fresh, &absent).unwrap());
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

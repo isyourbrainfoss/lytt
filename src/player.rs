@@ -490,7 +490,7 @@ fn read_wav(path: &Path) -> Result<WavPcm, String> {
 
 fn write_raw(pcm: &[u8]) -> Result<PathBuf, String> {
     let path = std::env::temp_dir().join(format!(
-        "podcast-gtk-{}-{}.raw",
+        "lytt-{}-{}.raw",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn local_wav_seeks_and_the_position_survives_reopen() {
-        let dir = std::env::temp_dir().join(format!("podcast-gtk-play-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lytt-play-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let wav = dir.join("tone.wav");

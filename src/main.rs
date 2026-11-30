@@ -5,22 +5,23 @@ mod window;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use podcast_gtk::paths;
-use podcast_gtk::store::Store;
+use lytt::art;
+use lytt::paths;
+use lytt::store::{self, Store};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 fn main() -> glib::ExitCode {
-    let store = match Store::open(&paths::data_dir()) {
+    let store = match open_library() {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("podcast-gtk: cannot open library: {err}");
+            eprintln!("lytt: cannot open library: {err}");
             return glib::ExitCode::from(1);
         }
     };
-    glib::set_application_name("Podcast GTK");
+    glib::set_application_name("Lytt");
     let app = adw::Application::builder()
-        .application_id("io.github.isyourbrainfoss.PodcastGtk")
+        .application_id("io.github.isyourbrainfoss.Lytt")
         .flags(gio::ApplicationFlags::empty())
         .build();
     let controller = Rc::new(RefCell::new(None::<Rc<window::Window>>));
@@ -41,6 +42,27 @@ fn main() -> glib::ExitCode {
         }
     });
     app.run()
+}
+
+/// Open the library, moving a host Podcast GTK directory the first time.
+///
+/// `LYTT_DATA_DIR` skips that move so tests and screenshots stay isolated.
+/// Inside Flatpak the app id is different, so the sandbox data directory is
+/// empty even when a host `podcast-gtk` folder exists. That copy is not visible
+/// here and is not imported.
+fn open_library() -> Result<Store, String> {
+    let dir = paths::data_dir();
+    if !paths::data_override_set() {
+        if let Err(err) = store::migrate_legacy_library(&dir, &paths::legacy_data_dir()) {
+            eprintln!("lytt: could not move the Podcast GTK library: {err}");
+        }
+    }
+    if !art::cache_override_set() {
+        if let Err(err) = art::migrate_legacy_cache(&art::cache_dir(), &art::legacy_cache_dir()) {
+            eprintln!("lytt: could not move the Podcast GTK art cache: {err}");
+        }
+    }
+    Store::open(&dir)
 }
 
 fn add_icon_search_path() {

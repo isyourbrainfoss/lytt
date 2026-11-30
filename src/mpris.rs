@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MPRIS on the session bus so a lock screen, Bluetooth headphones or a car
 //! can control playback. The well-known name is
-//! `org.mpris.MediaPlayer2.PodcastGtk`, plus an instance name for this process.
+//! `org.mpris.MediaPlayer2.Lytt`, plus an instance name for this process.
 //! If there is no session bus the app keeps playing without MPRIS.
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.PodcastGtk";
+pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.Lytt";
 pub const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
@@ -116,12 +116,12 @@ impl Root {
 
     #[zbus(property)]
     fn identity(&self) -> &str {
-        "Podcast GTK"
+        "Lytt"
     }
 
     #[zbus(property)]
     fn desktop_entry(&self) -> &str {
-        "io.github.isyourbrainfoss.PodcastGtk"
+        "io.github.isyourbrainfoss.Lytt"
     }
 
     #[zbus(property)]

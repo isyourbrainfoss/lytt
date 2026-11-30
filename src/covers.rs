@@ -10,7 +10,7 @@
 use gtk::gdk::Texture;
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
-use podcast_gtk::art;
+use lytt::art;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -239,7 +239,7 @@ impl ArtBoard {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (msg_tx, msg_rx) = mpsc::channel::<ArtMsg>();
         let _ = std::thread::Builder::new()
-            .name("podcast-art".into())
+            .name("lytt-art".into())
             .spawn(move || art_worker(job_rx, msg_tx));
         Self {
             memory: RefCell::new(Memory::new()),
@@ -335,7 +335,7 @@ impl ArtBoard {
                             loaded.push(LoadedArt { url, edge, texture });
                         }
                         Err(err) => {
-                            eprintln!("podcast-gtk: cover art: {err}");
+                            eprintln!("lytt: cover art: {err}");
                             self.failed.borrow_mut().insert(key);
                             self.fanout(&url, edge, None);
                         }
@@ -399,7 +399,7 @@ fn art_worker(jobs: Receiver<Job>, out: Sender<ArtMsg>) {
                 path,
             },
             Err(err) => {
-                eprintln!("podcast-gtk: cover art: {err}");
+                eprintln!("lytt: cover art: {err}");
                 ArtMsg::Failed {
                     url: job.url,
                     edge: job.edge,

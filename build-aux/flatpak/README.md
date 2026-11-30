@@ -15,18 +15,23 @@ at runtime stay in its XDG data directory. The manifest does not ask for
 
 ```sh
 flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
-flatpak-builder --user --force-clean --repo=flatpak-repo flatpak-build build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json
-flatpak build-bundle flatpak-repo podcast-gtk-x86_64.flatpak io.github.isyourbrainfoss.PodcastGtk
+flatpak-builder --user --force-clean --repo=flatpak-repo flatpak-build build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json
+flatpak build-bundle flatpak-repo lytt-x86_64.flatpak io.github.isyourbrainfoss.Lytt
 ```
 
 Finish arguments: Wayland, fallback X11, IPC, network, PulseAudio, DRI, the MPRIS
-names `org.mpris.MediaPlayer2.PodcastGtk` and `org.mpris.MediaPlayer2.PodcastGtk.*`,
+names `org.mpris.MediaPlayer2.Lytt` and `org.mpris.MediaPlayer2.Lytt.*`,
 and talk access to `org.freedesktop.portal.Desktop` for the idle/suspend inhibit.
+
+The app id changed from `io.github.isyourbrainfoss.PodcastGtk`, so a Flatpak install
+gets a new sandbox (`~/.var/app/io.github.isyourbrainfoss.Lytt/`). A host
+`podcast-gtk` data directory is not visible there and is not migrated. A host
+(non-Flatpak) install moves that directory on first start. See the README.
 
 ## Publishing
 
 Pushing a `v*` tag makes CI build both arches, attach
-`io.github.isyourbrainfoss.PodcastGtk-{x86_64,aarch64}.flatpak` (and `.sha256`) to the
+`io.github.isyourbrainfoss.Lytt-{x86_64,aarch64}.flatpak` (and `.sha256`) to the
 GitHub Release, and notify [isyourbrainfoss/flatpak](https://github.com/isyourbrainfoss/flatpak)
 when `FLATPAK_DISPATCH_TOKEN` is set. That repo signs and serves them at
 https://isyourbrainfoss.github.io/flatpak/ (remote `isyourbrainfoss`).

@@ -35,11 +35,11 @@ pub fn cache_file_name(url: &str, edge: u32) -> String {
     format!("{:016x}-{edge}.png", fnv1a64(url.as_bytes()))
 }
 
-/// Art directory. `PODCAST_GTK_CACHE_DIR`, when set and non-empty, is the
-/// directory itself. Otherwise `$XDG_CACHE_HOME/podcast-gtk/art`, then
-/// `~/.cache/podcast-gtk/art`.
+/// Art directory. `LYTT_CACHE_DIR`, when set and non-empty, is the
+/// directory itself. Otherwise `$XDG_CACHE_HOME/lytt/art`, then
+/// `~/.cache/lytt/art`.
 pub fn cache_dir() -> PathBuf {
-    let override_dir = std::env::var("PODCAST_GTK_CACHE_DIR").ok();
+    let override_dir = std::env::var("LYTT_CACHE_DIR").ok();
     let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     cache_dir_from(override_dir.as_deref(), xdg.as_deref(), home.as_deref())
@@ -64,6 +64,43 @@ pub fn cache_dir_from(
 
 pub fn cache_path(url: &str, edge: u32) -> PathBuf {
     cache_dir().join(cache_file_name(url, edge))
+}
+
+/// `LYTT_CACHE_DIR` is set, so the Podcast GTK cache is left where it is.
+pub fn cache_override_set() -> bool {
+    std::env::var("LYTT_CACHE_DIR")
+        .ok()
+        .is_some_and(|dir| !dir.trim().is_empty())
+}
+
+/// `$XDG_CACHE_HOME/podcast-gtk/art`, then `~/.cache/podcast-gtk/art`.
+pub fn legacy_cache_dir() -> PathBuf {
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    legacy_cache_dir_from(xdg.as_deref(), home.as_deref())
+}
+
+pub fn legacy_cache_dir_from(xdg_cache: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(xdg) = xdg_cache.filter(|path| !path.as_os_str().is_empty()) {
+        return xdg.join(crate::paths::LEGACY_APP_DIR_NAME).join("art");
+    }
+    home.unwrap_or_else(|| Path::new("."))
+        .join(".cache")
+        .join(crate::paths::LEGACY_APP_DIR_NAME)
+        .join("art")
+}
+
+/// Move the old art cache when the new one does not exist yet.
+/// An existing new directory wins; the old files are left in place.
+pub fn migrate_legacy_cache(new_dir: &Path, legacy_dir: &Path) -> std::io::Result<bool> {
+    if new_dir.exists() || !legacy_dir.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = new_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(legacy_dir, new_dir)?;
+    Ok(true)
 }
 
 /// A finished cache file for this URL and edge, if one is already on disk.
@@ -422,16 +459,38 @@ mod tests {
                 Some(Path::new("/xdg")),
                 Some(Path::new("/home/a"))
             ),
-            PathBuf::from("/xdg/podcast-gtk/art")
+            PathBuf::from("/xdg/lytt/art")
         );
         assert_eq!(
             cache_dir_from(None, Some(Path::new("")), Some(Path::new("/home/a"))),
-            PathBuf::from("/home/a/.cache/podcast-gtk/art")
+            PathBuf::from("/home/a/.cache/lytt/art")
         );
         assert_eq!(
             cache_dir_from(None, None, Some(Path::new("/home/a"))),
-            PathBuf::from("/home/a/.cache/podcast-gtk/art")
+            PathBuf::from("/home/a/.cache/lytt/art")
         );
+    }
+
+    #[test]
+    fn legacy_cache_moves_only_when_the_new_dir_is_absent() {
+        let base = std::env::temp_dir().join(format!("lytt-art-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("podcast-gtk").join("art");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("abc-96.png"), b"png").unwrap();
+        let new_dir = base.join("lytt").join("art");
+        assert!(migrate_legacy_cache(&new_dir, &legacy).unwrap());
+        assert!(new_dir.join("abc-96.png").is_file());
+        assert!(!legacy.exists());
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("stay.png"), b"x").unwrap();
+        assert!(!migrate_legacy_cache(&new_dir, &legacy).unwrap());
+        assert!(legacy.join("stay.png").is_file());
+        assert_eq!(
+            legacy_cache_dir_from(Some(Path::new("/xdg")), Some(Path::new("/home/a"))),
+            PathBuf::from("/xdg/podcast-gtk/art")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -548,7 +607,7 @@ mod tests {
     #[test]
     fn cached_file_short_circuits_when_the_png_exists() {
         let dir = std::env::temp_dir().join(format!(
-            "podcast-gtk-art-cache-{}-{}",
+            "lytt-art-cache-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -569,7 +628,7 @@ mod tests {
     #[test]
     fn local_source_decodes_a_file_url() {
         let dir = std::env::temp_dir().join(format!(
-            "podcast-gtk-art-file-{}-{}",
+            "lytt-art-file-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -583,7 +642,7 @@ mod tests {
         assert!(uri.contains("%20"));
         assert_eq!(local_source(&uri).as_deref(), Some(path.as_path()));
         assert_eq!(read_source(&uri).unwrap(), b"hello-art");
-        assert!(read_source("file:///no/such/podcast-gtk-art.png").is_err());
+        assert!(read_source("file:///no/such/lytt-art.png").is_err());
         assert!(read_source("ftp://example.com/a.png").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -686,7 +745,7 @@ mod tests {
         }
         let png = encode_rgba_png(8, 4, &pixels);
         let dir = std::env::temp_dir().join(format!(
-            "podcast-gtk-art-scale-{}-{}",
+            "lytt-art-scale-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -706,7 +765,7 @@ mod tests {
     #[test]
     fn ensure_cached_does_not_touch_an_existing_file() {
         let dir = std::env::temp_dir().join(format!(
-            "podcast-gtk-art-hit-{}-{}",
+            "lytt-art-hit-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -714,10 +773,10 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let previous = std::env::var_os("PODCAST_GTK_CACHE_DIR");
+        let previous = std::env::var_os("LYTT_CACHE_DIR");
         // SAFETY: the test restores the variable before returning, and art
         // tests do not read this variable from another thread.
-        unsafe { std::env::set_var("PODCAST_GTK_CACHE_DIR", &dir) };
+        unsafe { std::env::set_var("LYTT_CACHE_DIR", &dir) };
         let url = "https://example.com/does-not-exist-and-must-not-be-fetched.png";
         let path = cache_path(url, THUMB_PX);
         std::fs::write(&path, b"already").unwrap();
@@ -725,16 +784,16 @@ mod tests {
         assert_eq!(got, path);
         assert_eq!(std::fs::read(&path).unwrap(), b"already");
         if let Some(previous) = previous {
-            unsafe { std::env::set_var("PODCAST_GTK_CACHE_DIR", previous) };
+            unsafe { std::env::set_var("LYTT_CACHE_DIR", previous) };
         } else {
-            unsafe { std::env::remove_var("PODCAST_GTK_CACHE_DIR") };
+            unsafe { std::env::remove_var("LYTT_CACHE_DIR") };
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn mpris_art_uri_prefers_episode_then_show_and_needs_a_cached_file() {
-        let dir = std::env::temp_dir().join(format!("podcast-gtk-arturi-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lytt-arturi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ep = "https://example.com/ep.jpg";

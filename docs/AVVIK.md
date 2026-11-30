@@ -1,8 +1,68 @@
 # Avvik
 
-Deviations and decisions for Podcast GTK. Each entry records what changed, why, which files, the sha256, the off switch, and the rollback.
+Deviations and decisions for Lytt. Each entry records what changed, why, which files, the sha256, the off switch, and the rollback.
+
+The app was called Podcast GTK during development. Entries below the rename entry still use that name, `podcast-gtk`, `PODCAST_GTK_*` and `io.github.isyourbrainfoss.PodcastGtk`. Those switches are now `LYTT_*`. The binary is `lytt`. The app id is `io.github.isyourbrainfoss.Lytt`.
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
+
+## 2026-11-30 — Rename Podcast GTK to Lytt
+
+### What
+
+The program is Lytt (Norwegian “listen”). The app id is `io.github.isyourbrainfoss.Lytt`, the Cargo package and binary are `lytt`, and the library crate is `lytt`. The display name is Lytt. MPRIS owns `org.mpris.MediaPlayer2.Lytt` and `org.mpris.MediaPlayer2.Lytt.instance<pid>`. The object path is still `/org/mpris/MediaPlayer2`. Track ids are `/io/github/isyourbrainfoss/Lytt/Episode<N>`.
+
+Environment variables are `LYTT_DATA_DIR`, `LYTT_CACHE_DIR`, `LYTT_CAPTURE`, `LYTT_CAPTURE_VIEW`, `LYTT_SIZE`, `LYTT_COLOR_SCHEME` and `LYTT_NO_BLUR`. The data directory is `$XDG_DATA_HOME/lytt` (database `lytt.db`). The art cache is `$XDG_CACHE_HOME/lytt/art`.
+
+On a host start, if the new data directory does not exist and `$XDG_DATA_HOME/podcast-gtk` does, `migrate_legacy_library` renames that directory, renames `podcast-gtk.db`, `podcast-gtk.db-wal` and `podcast-gtk.db-shm` to `lytt.db` (and the same suffixes), and rewrites `episodes.local_path` values that start with the old directory. The art cache is moved the same way when `$XDG_CACHE_HOME/lytt/art` does not exist yet. A half-finished move that left `podcast-gtk.db` inside the new directory is finished on the next start. `LYTT_DATA_DIR` and `LYTT_CACHE_DIR` skip the move so tests never touch a real library.
+
+Inside Flatpak the app id changed, so the sandbox (`~/.var/app/io.github.isyourbrainfoss.Lytt/`) is a new empty directory. The old Podcast GTK sandbox is not visible to it and is not imported.
+
+Version stays 0.1.0. The metainfo release note is “First release.” CI runs `appstreamcli validate --no-net` on the metainfo (it has no `@vars@`) and `desktop-file-validate` on a copy named `io.github.isyourbrainfoss.Lytt.desktop`.
+
+### Why
+
+The owner asked for a better name before installing on the phone, and for an existing host library to come along. The public repository will be renamed to `isyourbrainfoss/lytt` separately. No tag was created here.
+
+### Files
+
+- `Cargo.toml`
+- `meson.build`
+- `src/paths.rs`
+- `src/store.rs`
+- `src/art.rs`
+- `src/main.rs`
+- `src/mpris.rs`
+- `data/io.github.isyourbrainfoss.Lytt.desktop.in`
+- `data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in`
+- `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json`
+- `.github/workflows/ci.yml`
+- `README.md`
+
+### sha256
+
+| File | sha256 |
+|---|---|
+| `Cargo.toml` | `e9259f54bcd2c52f46538a9d1b278718cbcb85ae9b7f5c9e9e04d6439f52eef9` |
+| `meson.build` | `9d5e0060a754bd6ecda268ff578a7a50c614661cdc3fc88819e9a237862b65ec` |
+| `src/paths.rs` | `cc316b01773615b3f8e0d9d23196ac700de9a302c5c7d7dcb1b0841e5716b6a9` |
+| `src/store.rs` | `5507ead4eeb79938dcf0527408ddc048896a63c2332153576570a78fb75a5a32` |
+| `src/art.rs` | `3f45b43d8509d44f65650c0479b1c2ff7e7c363139c8b2c160aada2f2c01339a` |
+| `src/main.rs` | `25219463dc71f867e3b5df4cf0402e3051cd91fea68a623efc99f010e38ba633` |
+| `src/mpris.rs` | `b04bba58bcde93ce1a8e8c5abae2994a0ea17b8fd39d4cfb9c997ee06bd07010` |
+| `data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in` | `d7f20fe956ca9a5c215164b81349fc0ff0b486ae9c99c412c68d0502204cc7a3` |
+| `data/io.github.isyourbrainfoss.Lytt.desktop.in` | `9b37c7d04e75c4fc94a65072cd74ce4066b2d371d404bef6db0619ac04a95eff` |
+| `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json` | `8fc4171a7801e013666f4d72e3235dca9c30bcf5800df210aef2af79dfe41e7f` |
+| `.github/workflows/ci.yml` | `87b57ce07a0e9370d21b6c3849da484b39b965c2db9398b0009dff8e10d4b610` |
+| `README.md` | `08c712419935d991ebf25a6fa060f451935ab8ae6d9e6ca81e475e5cadc539c7` |
+
+### Off switch
+
+Set `LYTT_DATA_DIR` (and `LYTT_CACHE_DIR` for art) to skip the move from `podcast-gtk`.
+
+### Rollback
+
+Move `$XDG_DATA_HOME/lytt` back to `$XDG_DATA_HOME/podcast-gtk`, and rename `lytt.db`, `lytt.db-wal` and `lytt.db-shm` to `podcast-gtk.db` (and the same suffixes). Revert this commit to restore the Podcast GTK app id. A Flatpak sandbox under the Lytt app id can be removed with `flatpak uninstall`; it does not contain the old sandbox's library.
 
 ## 2026-11-30 — Cover art, and a blurred Now playing page inspired by Gelly
 

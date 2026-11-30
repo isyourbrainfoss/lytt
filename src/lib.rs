@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Podcast GTK library: library database, feeds, queue and playback rules.
+//! Lytt library: library database, feeds, queue and playback rules.
 //! The GTK shell lives behind the `ui` feature.
 
 pub mod art;

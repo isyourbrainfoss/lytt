@@ -24,10 +24,17 @@ jobs:
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-            gstreamer1.0-libav libssl-dev pkg-config
+            gstreamer1.0-libav libssl-dev pkg-config appstream desktop-file-utils
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Validate metainfo and desktop file
+        run: |
+          appstreamcli validate --no-net data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in
+          # The source file has no @vars@. desktop-file-validate requires a .desktop name.
+          desk=$(mktemp -d)
+          cp data/io.github.isyourbrainfoss.Lytt.desktop.in "$desk/io.github.isyourbrainfoss.Lytt.desktop"
+          desktop-file-validate "$desk/io.github.isyourbrainfoss.Lytt.desktop"
       - name: Adaptive UI screenshots
         run: xvfb-run -a -s "-screen 0 1920x1200x24" build-aux/screenshots.sh
   flatpak:
@@ -51,18 +58,18 @@ jobs:
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive -y flathub org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
       - name: Build offline in the sandbox
-        run: flatpak-builder --user --force-clean --default-branch=stable --repo=flatpak-repo flatpak-build build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json
+        run: flatpak-builder --user --force-clean --default-branch=stable --repo=flatpak-repo flatpak-build build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json
       - name: Create bundle
         run: |
           flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            flatpak-repo io.github.isyourbrainfoss.PodcastGtk-${{ matrix.arch }}.flatpak \
-            io.github.isyourbrainfoss.PodcastGtk stable
-          sha256sum io.github.isyourbrainfoss.PodcastGtk-${{ matrix.arch }}.flatpak \
-            > io.github.isyourbrainfoss.PodcastGtk-${{ matrix.arch }}.flatpak.sha256
+            flatpak-repo io.github.isyourbrainfoss.Lytt-${{ matrix.arch }}.flatpak \
+            io.github.isyourbrainfoss.Lytt stable
+          sha256sum io.github.isyourbrainfoss.Lytt-${{ matrix.arch }}.flatpak \
+            > io.github.isyourbrainfoss.Lytt-${{ matrix.arch }}.flatpak.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: podcast-gtk-${{ matrix.arch }}
-          path: io.github.isyourbrainfoss.PodcastGtk-${{ matrix.arch }}.flatpak*
+          name: lytt-${{ matrix.arch }}
+          path: io.github.isyourbrainfoss.Lytt-${{ matrix.arch }}.flatpak*
 
   # On a v* tag: attach both bundles to the GitHub Release and tell isyourbrainfoss/flatpak,
   # which imports, signs and serves them at https://isyourbrainfoss.github.io/flatpak/.
@@ -77,7 +84,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: podcast-gtk-*
+          pattern: lytt-*
           merge-multiple: true
       - name: Create or update GitHub Release
         env:
@@ -90,7 +97,7 @@ jobs:
             gh release upload "$TAG" ./*.flatpak ./*.sha256 -R "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$TAG" ./*.flatpak ./*.sha256 -R "$GITHUB_REPOSITORY" \
-              --title "Podcast GTK $TAG" --generate-notes
+              --title "Lytt $TAG" --generate-notes
           fi
       - name: Notify isyourbrainfoss/flatpak
         env:
@@ -103,5 +110,5 @@ jobs:
           fi
           GH_TOKEN="$DISPATCH_TOKEN" gh api repos/isyourbrainfoss/flatpak/dispatches \
             -f event_type=app-updated \
-            -F 'client_payload[app]=io.github.isyourbrainfoss.PodcastGtk' \
+            -F 'client_payload[app]=io.github.isyourbrainfoss.Lytt' \
             -F "client_payload[tag]=$TAG"

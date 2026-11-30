@@ -1,12 +1,12 @@
 {
-  "app-id": "io.github.isyourbrainfoss.PodcastGtk",
+  "app-id": "io.github.isyourbrainfoss.Lytt",
   "runtime": "org.gnome.Platform",
   "runtime-version": "51",
   "sdk": "org.gnome.Sdk",
   "sdk-extensions": [
     "org.freedesktop.Sdk.Extension.rust-stable"
   ],
-  "command": "podcast-gtk",
+  "command": "lytt",
   "finish-args": [
     "--socket=wayland",
     "--socket=fallback-x11",
@@ -14,20 +14,20 @@
     "--share=network",
     "--socket=pulseaudio",
     "--device=dri",
-    "--own-name=org.mpris.MediaPlayer2.PodcastGtk",
-    "--own-name=org.mpris.MediaPlayer2.PodcastGtk.*"
+    "--own-name=org.mpris.MediaPlayer2.Lytt",
+    "--own-name=org.mpris.MediaPlayer2.Lytt.*"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",
     "env": {
-      "CARGO_HOME": "/run/build/podcast-gtk/cargo",
+      "CARGO_HOME": "/run/build/lytt/cargo",
       "CARGO_NET_OFFLINE": "true",
       "CARGO_BUILD_JOBS": "2"
     }
   },
   "modules": [
     {
-      "name": "podcast-gtk",
+      "name": "lytt",
       "buildsystem": "meson",
       "sources": [
         {

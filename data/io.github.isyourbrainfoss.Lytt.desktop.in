@@ -1,9 +1,9 @@
 [Desktop Entry]
-Name=Podcast GTK
+Name=Lytt
 GenericName=Podcast Player
 Comment=Listen to podcasts, keep your place, and keep a queue
-Exec=podcast-gtk
-Icon=io.github.isyourbrainfoss.PodcastGtk
+Exec=lytt
+Icon=io.github.isyourbrainfoss.Lytt
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;Network;GTK;GNOME;
