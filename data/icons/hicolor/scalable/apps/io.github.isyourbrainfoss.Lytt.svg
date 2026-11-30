@@ -1,7 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: CC0-1.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="28" fill="#1f6f6a"/>
-  <path d="M22 74c6-18 10-18 16 0s10 18 16 0 10-18 16 0 10 18 16 0 10-18 16 0" fill="none" stroke="#e7f6f4" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M50 42l32 22-32 22z" fill="#e7f6f4"/>
+  <defs>
+    <linearGradient id="face" x1="0" y1="14" x2="0" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffbe6f"/>
+      <stop offset="1" stop-color="#ff7800"/>
+    </linearGradient>
+    <linearGradient id="side" x1="12" y1="0" x2="116" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c64600"/>
+      <stop offset="0.5" stop-color="#e66100"/>
+      <stop offset="1" stop-color="#c64600"/>
+    </linearGradient>
+  </defs>
+  <!-- side / depth -->
+  <path d="M36 22h56a24 24 0 0 1 24 24v32a24 24 0 0 1-24 24H50l-20 16c-3 2.4-6 1-6-3v-13.6A24 24 0 0 1 12 78V46a24 24 0 0 1 24-24z" fill="url(#side)"/>
+  <!-- face -->
+  <path d="M36 14h56a24 24 0 0 1 24 24v32a24 24 0 0 1-24 24H50l-20 16c-3 2.4-6 1-6-3v-13.6A24 24 0 0 1 12 70V38a24 24 0 0 1 24-24z" fill="url(#face)"/>
+  <!-- top highlight -->
+  <path d="M36 15h56a23 23 0 0 1 23 23v2a23 23 0 0 0-23-23H36a23 23 0 0 0-23 23v-2a23 23 0 0 1 23-23z" fill="#ffbe6f" opacity="0.8"/>
+  <!-- sound bars -->
+  <g stroke="#c64600" stroke-opacity="0.45" stroke-width="12" stroke-linecap="round" fill="none" transform="translate(0 3)">
+    <path d="M32 48v12"/><path d="M48 38v32"/><path d="M64 28v52"/><path d="M80 40v28"/><path d="M96 47v14"/>
+  </g>
+  <g stroke="#ffffff" stroke-width="12" stroke-linecap="round" fill="none">
+    <path d="M32 48v12"/><path d="M48 38v32"/><path d="M64 28v52"/><path d="M80 40v28"/><path d="M96 47v14"/>
+  </g>
 </svg>

@@ -627,3 +627,29 @@ only appeared after a manual refresh.
 
 Revert `feat(ui): episode details, played state, quieter refresh and phone fixes`.
 
+## 0.1.3: new app icon
+
+### What
+
+A new app icon: an orange speech bubble with a white sound wave (five
+rounded bars), drawn in the GNOME HIG style on the 128 px grid with
+GNOME palette colours (Orange 1–5), a soft top highlight and a darker
+side for depth. The symbolic icon is the same bubble at 16 px with
+three bars cut out, single colour, aligned to the pixel grid.
+
+### Why
+
+The owner found the old teal tile with a wave and a play triangle
+unattractive. The bubble says "talk", the bars say "audio"; orange
+keeps it warm and apart from GNOME Podcasts. Checked at 128, 64 and
+32 px on light and dark backgrounds.
+
+### Files
+
+- `data/icons/hicolor/scalable/apps/io.github.isyourbrainfoss.Lytt.svg`
+- `data/icons/hicolor/symbolic/apps/io.github.isyourbrainfoss.Lytt-symbolic.svg`
+
+### Rollback
+
+Revert `feat(icon): orange speech bubble with a sound wave`.
+
