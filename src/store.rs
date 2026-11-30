@@ -2,7 +2,7 @@
 //! SQLite library. WAL with `synchronous=FULL` so a flushed position survives
 //! a kill. Each public method commits before it returns.
 
-use crate::model::{Chapter, Episode, NowPlaying, ParsedFeed, Show};
+use crate::model::{Chapter, Episode, EpisodeRef, NowPlaying, ParsedFeed, Show};
 use crate::playback::{self, Playhead, Transport};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -15,6 +15,12 @@ const EPISODE_SQL: &str = "\
 SELECT e.id, e.show_id, e.guid, e.title, e.description, e.audio_url, e.mime, \
 e.duration_ms, e.published, e.image_url, e.played, e.position_ms, e.local_path, \
 s.title, e.chapters_url, s.image_url \
+FROM episodes e JOIN shows s ON s.id = e.show_id";
+
+/// List rows. No description, guid, mime, or chapters URL.
+const EPISODE_LIST_SQL: &str = "\
+SELECT e.id, e.show_id, e.title, e.audio_url, e.duration_ms, e.published, \
+e.image_url, e.played, e.position_ms, e.local_path, s.title, s.image_url \
 FROM episodes e JOIN shows s ON s.id = e.show_id";
 
 #[derive(Clone)]
@@ -168,6 +174,18 @@ impl Store {
         Ok(())
     }
 
+    pub fn show(&self, id: i64) -> Result<Option<Show>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, title, feed_url, site_url, description, image_url, author \
+             FROM shows WHERE id = ?1",
+            params![id],
+            map_show,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     pub fn shows(&self) -> Result<Vec<Show>> {
         let conn = self.lock();
         let mut stmt = conn
@@ -176,21 +194,29 @@ impl Store {
                  FROM shows ORDER BY title COLLATE NOCASE",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Show {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    feed_url: row.get(2)?,
-                    site_url: row.get(3)?,
-                    description: row.get(4)?,
-                    image_url: row.get(5)?,
-                    author: row.get(6)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], map_show).map_err(|e| e.to_string())?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn episode_exists(&self, id: i64) -> Result<bool> {
+        let conn = self.lock();
+        conn.query_row("SELECT 1 FROM episodes WHERE id = ?1", params![id], |_| {
+            Ok(())
+        })
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn episode_count(&self, show_id: i64) -> Result<i64> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM episodes WHERE show_id = ?1",
+            params![show_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn episode(&self, id: i64) -> Result<Option<Episode>> {
@@ -207,6 +233,16 @@ impl Store {
     pub fn episodes_for_show(&self, show_id: i64) -> Result<Vec<Episode>> {
         self.query_episodes(
             &format!("{EPISODE_SQL} WHERE e.show_id = ?1 ORDER BY e.published DESC, e.id DESC"),
+            &[show_id],
+        )
+    }
+
+    /// Episodes of one show, newest first, without show notes.
+    pub fn episodes_for_show_list(&self, show_id: i64) -> Result<Vec<EpisodeRef>> {
+        self.query_episode_refs(
+            &format!(
+                "{EPISODE_LIST_SQL} WHERE e.show_id = ?1 ORDER BY e.published DESC, e.id DESC"
+            ),
             &[show_id],
         )
     }
@@ -240,13 +276,11 @@ impl Store {
 
     /// Started and not yet played.
     pub fn continue_list(&self) -> Result<Vec<Episode>> {
-        self.query_episodes(
-            &format!(
-                "{EPISODE_SQL} WHERE e.position_ms > 0 AND e.played = 0 \
-                 ORDER BY e.position_updated_at DESC, e.id DESC"
-            ),
-            &[],
-        )
+        self.query_episodes(&format!("{EPISODE_SQL} {}", CONTINUE_WHERE), &[])
+    }
+
+    pub fn continue_list_refs(&self) -> Result<Vec<EpisodeRef>> {
+        self.query_episode_refs(&format!("{EPISODE_LIST_SQL} {CONTINUE_WHERE}"), &[])
     }
 
     /// Unplayed episodes that have not been started, newest first.
@@ -255,15 +289,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Every unplayed, unstarted episode, without show notes and without a page cap.
+    pub fn new_list_refs(&self) -> Result<Vec<EpisodeRef>> {
+        self.query_episode_refs(&format!("{EPISODE_LIST_SQL} {NEW_WHERE}"), &[])
+    }
+
     /// Newest unplayed episodes, plus whether another page exists.
     /// `limit` rows are returned. One extra row is fetched only to set the flag.
     pub fn new_list_limited(&self, limit: i64) -> Result<(Vec<Episode>, bool)> {
         let limit = limit.max(0);
         let mut rows = self.query_episodes(
-            &format!(
-                "{EPISODE_SQL} WHERE e.played = 0 AND e.position_ms = 0 \
-                 ORDER BY e.published DESC, e.id DESC LIMIT ?1"
-            ),
+            &format!("{EPISODE_SQL} {NEW_WHERE} LIMIT ?1"),
             &[limit.saturating_add(1)],
         )?;
         let more = rows.len() as i64 > limit;
@@ -274,13 +310,11 @@ impl Store {
     }
 
     pub fn downloads(&self) -> Result<Vec<Episode>> {
-        self.query_episodes(
-            &format!(
-                "{EPISODE_SQL} WHERE e.local_path IS NOT NULL AND e.local_path != '' \
-                 ORDER BY e.title COLLATE NOCASE"
-            ),
-            &[],
-        )
+        self.query_episodes(&format!("{EPISODE_SQL} {DOWNLOADS_WHERE}"), &[])
+    }
+
+    pub fn downloads_refs(&self) -> Result<Vec<EpisodeRef>> {
+        self.query_episode_refs(&format!("{EPISODE_LIST_SQL} {DOWNLOADS_WHERE}"), &[])
     }
 
     pub fn chapters(&self, episode_id: i64) -> Result<Vec<Chapter>> {
@@ -804,10 +838,23 @@ impl Store {
     }
 
     fn query_episodes(&self, sql: &str, args: &[i64]) -> Result<Vec<Episode>> {
+        self.query_mapped(sql, args, map_episode)
+    }
+
+    fn query_episode_refs(&self, sql: &str, args: &[i64]) -> Result<Vec<EpisodeRef>> {
+        self.query_mapped(sql, args, map_episode_ref)
+    }
+
+    fn query_mapped<T>(
+        &self,
+        sql: &str,
+        args: &[i64],
+        map: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(args.iter()), map_episode)
+            .query_map(rusqlite::params_from_iter(args.iter()), map)
             .map_err(|e| e.to_string())?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
@@ -869,6 +916,30 @@ fn demo_episode(
     }
 }
 
+const CONTINUE_WHERE: &str = "\
+WHERE e.position_ms > 0 AND e.played = 0 \
+ORDER BY e.position_updated_at DESC, e.id DESC";
+
+const NEW_WHERE: &str = "\
+WHERE e.played = 0 AND e.position_ms = 0 \
+ORDER BY e.published DESC, e.id DESC";
+
+const DOWNLOADS_WHERE: &str = "\
+WHERE e.local_path IS NOT NULL AND e.local_path != '' \
+ORDER BY e.title COLLATE NOCASE";
+
+fn map_show(row: &rusqlite::Row<'_>) -> rusqlite::Result<Show> {
+    Ok(Show {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        feed_url: row.get(2)?,
+        site_url: row.get(3)?,
+        description: row.get(4)?,
+        image_url: row.get(5)?,
+        author: row.get(6)?,
+    })
+}
+
 fn map_episode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episode> {
     let local: Option<String> = row.get(12)?;
     Ok(Episode {
@@ -888,6 +959,24 @@ fn map_episode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episode> {
         show_title: row.get(13)?,
         chapters_url: row.get(14)?,
         show_image_url: row.get(15)?,
+    })
+}
+
+fn map_episode_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRef> {
+    let local: Option<String> = row.get(9)?;
+    Ok(EpisodeRef {
+        id: row.get(0)?,
+        show_id: row.get(1)?,
+        title: row.get(2)?,
+        audio_url: row.get(3)?,
+        duration_ms: row.get(4)?,
+        published: row.get(5)?,
+        image_url: row.get(6)?,
+        played: row.get::<_, i64>(7)? != 0,
+        position_ms: row.get(8)?,
+        local_path: local.filter(|path| !path.is_empty()),
+        show_title: row.get(10)?,
+        show_image_url: row.get(11)?,
     })
 }
 
@@ -1435,6 +1524,107 @@ mod tests {
         // Indexes already exist, so this open does not create them again.
         let _again = Store::open(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn light_list_matches_full_episode_order() {
+        let dir =
+            std::env::temp_dir().join(format!("lytt-light-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe("https://example.com/light.xml", "Light")
+            .unwrap();
+        let notes = "<p>Hello &amp; welcome. &#160; Long notes.</p>".repeat(30);
+        let episodes = (0..6)
+            .map(|index| ParsedEpisode {
+                guid: format!("g{index}"),
+                title: format!("Episode {index}"),
+                description: notes.clone(),
+                audio_url: format!("https://example.com/{index}.mp3"),
+                mime: "audio/mpeg".into(),
+                duration_ms: Some(3_600_000),
+                published: 1_700_000_000 + index,
+                image_url: format!("https://example.com/{index}.jpg"),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            })
+            .collect();
+        store
+            .apply_feed(
+                show,
+                &ParsedFeed {
+                    title: "Light Show".into(),
+                    description: "show notes".into(),
+                    site_url: "https://example.com".into(),
+                    image_url: "https://example.com/show.jpg".into(),
+                    author: "Ada".into(),
+                    episodes,
+                },
+            )
+            .unwrap();
+        let full = store.episodes_for_show(show).unwrap();
+        let light = store.episodes_for_show_list(show).unwrap();
+        assert_eq!(full.len(), 6);
+        assert_eq!(store.episode_count(show).unwrap(), 6);
+        assert!(store.episode_exists(full[0].id).unwrap());
+        assert!(!store.episode_exists(full[0].id + 100_000).unwrap());
+        assert_eq!(store.show(show).unwrap().unwrap().title, "Light Show");
+        assert!(store.show(show + 50).unwrap().is_none());
+        assert_eq!(
+            full.iter().map(|episode| episode.id).collect::<Vec<_>>(),
+            light.iter().map(|episode| episode.id).collect::<Vec<_>>()
+        );
+        for (episode, row) in full.iter().zip(&light) {
+            assert_eq!(row, &EpisodeRef::from_episode(episode));
+            assert!(episode.description.contains("welcome"));
+        }
+        // Newest first: the highest published value is index 5.
+        assert_eq!(light[0].title, "Episode 5");
+        assert_eq!(light[0].show_title, "Light Show");
+        assert_eq!(light[0].show_image_url, "https://example.com/show.jpg");
+
+        store
+            .save_position(full[1].id, 600_000, false, 1.0)
+            .unwrap();
+        store
+            .set_local_path(full[2].id, Some("/tmp/lytt-light.mp3"))
+            .unwrap();
+        let full_new = store.new_list().unwrap();
+        let light_new = store.new_list_refs().unwrap();
+        assert_eq!(ids_of(&full_new), ids_of_ref(&light_new));
+        let full_continue = store.continue_list().unwrap();
+        let light_continue = store.continue_list_refs().unwrap();
+        assert_eq!(ids_of(&full_continue), ids_of_ref(&light_continue));
+        assert_eq!(light_continue.len(), 1);
+        let full_downloads = store.downloads().unwrap();
+        let light_downloads = store.downloads_refs().unwrap();
+        assert_eq!(ids_of(&full_downloads), ids_of_ref(&light_downloads));
+        assert_eq!(
+            light_downloads[0].local_path.as_deref(),
+            Some("/tmp/lytt-light.mp3")
+        );
+
+        assert!(!EPISODE_LIST_SQL.to_lowercase().contains("description"));
+        let plan = store
+            .query_plan(&format!(
+                "{EPISODE_LIST_SQL} WHERE e.show_id = {show} ORDER BY e.published DESC, e.id DESC"
+            ))
+            .unwrap();
+        assert!(plan.contains("episodes_show_published"), "{plan}");
+        let new_plan = store
+            .query_plan(&format!("{EPISODE_LIST_SQL} {NEW_WHERE}"))
+            .unwrap();
+        assert!(new_plan.contains("episodes_new"), "{new_plan}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ids_of(episodes: &[Episode]) -> Vec<i64> {
+        episodes.iter().map(|episode| episode.id).collect()
+    }
+
+    fn ids_of_ref(episodes: &[EpisodeRef]) -> Vec<i64> {
+        episodes.iter().map(|episode| episode.id).collect()
     }
 
     fn store_with_show(tag: &str, count: i64) -> (Store, i64, Vec<Episode>) {

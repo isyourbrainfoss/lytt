@@ -35,6 +35,43 @@ pub struct Episode {
     pub show_image_url: String,
 }
 
+/// Episode fields a list row needs. Descriptions stay out of this so opening
+/// a long show does not read every show-notes page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpisodeRef {
+    pub id: i64,
+    pub show_id: i64,
+    pub title: String,
+    pub audio_url: String,
+    pub duration_ms: Option<i64>,
+    pub published: i64,
+    pub image_url: String,
+    pub played: bool,
+    pub position_ms: i64,
+    pub local_path: Option<String>,
+    pub show_title: String,
+    pub show_image_url: String,
+}
+
+impl EpisodeRef {
+    pub fn from_episode(episode: &Episode) -> Self {
+        Self {
+            id: episode.id,
+            show_id: episode.show_id,
+            title: episode.title.clone(),
+            audio_url: episode.audio_url.clone(),
+            duration_ms: episode.duration_ms,
+            published: episode.published,
+            image_url: episode.image_url.clone(),
+            played: episode.played,
+            position_ms: episode.position_ms,
+            local_path: episode.local_path.clone(),
+            show_title: episode.show_title.clone(),
+            show_image_url: episode.show_image_url.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chapter {
     pub start_ms: i64,
