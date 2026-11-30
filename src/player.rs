@@ -32,7 +32,8 @@ const BUFFER_DURATION_NS: i64 = 15 * 1_000_000_000;
 const BUFFER_SIZE_BYTES: i32 = 8 * 1024 * 1024;
 
 pub enum SinkPref {
-    /// pipewiresink, then pulsesink, then autoaudiosink, then fakesink.
+    /// The first of [`AUTO_SINKS`] that can open the sound server, then
+    /// fakesink.
     Auto,
     /// Clocked fakesink, for tests and headless runs.
     Fake,
@@ -102,6 +103,15 @@ impl Player {
         playbin.set_property("video-sink", &video);
         let audio = make_sink(&sink)?;
         playbin.set_property("audio-sink", &audio);
+        // Some podcast CDNs refuse GStreamer's default agent.
+        playbin.connect("source-setup", false, |values| {
+            if let Some(source) = values.get(1).and_then(|v| v.get::<gst::Element>().ok()) {
+                if source.has_property("user-agent") {
+                    source.set_property("user-agent", crate::net::USER_AGENT);
+                }
+            }
+            None
+        });
         let (tx, rx) = mpsc::channel();
         let tx_watch = tx.clone();
         let watched = playbin.clone();
@@ -113,7 +123,10 @@ impl Player {
                 let sent = match message.view() {
                     gst::MessageView::Eos(..) => tx_watch.send(Event::Eos).is_ok(),
                     gst::MessageView::Error(error) => tx_watch
-                        .send(Event::Error(error.error().to_string()))
+                        .send(Event::Error(describe_gst_error(
+                            &error.error().to_string(),
+                            error.debug().as_ref().map(|d| d.as_str()),
+                        )))
                         .is_ok(),
                     gst::MessageView::Buffering(buffering) => {
                         tx_watch.send(Event::Buffering(buffering.percent())).is_ok()
@@ -437,9 +450,12 @@ impl Player {
             .add_watch(move |_, message| {
                 let sent = match message.view() {
                     gst::MessageView::Eos(..) => tx.send(Event::Eos).is_ok(),
-                    gst::MessageView::Error(error) => {
-                        tx.send(Event::Error(error.error().to_string())).is_ok()
-                    }
+                    gst::MessageView::Error(error) => tx
+                        .send(Event::Error(describe_gst_error(
+                            &error.error().to_string(),
+                            error.debug().as_ref().map(|d| d.as_str()),
+                        )))
+                        .is_ok(),
                     _ => false,
                 };
                 if sent {
@@ -478,13 +494,79 @@ fn make_sink(pref: &SinkPref) -> Result<gst::Element, String> {
     match pref {
         SinkPref::Fake => fake_sink(true),
         SinkPref::Auto => {
-            for name in ["pipewiresink", "pulsesink", "autoaudiosink"] {
-                if let Ok(element) = gst::ElementFactory::make(name).build() {
+            for name in AUTO_SINKS {
+                let Ok(element) = gst::ElementFactory::make(name).build() else {
+                    continue;
+                };
+                // Creating a sink always works; connecting is what fails.
+                // pipewiresink is in the GNOME runtime but the Flatpak only
+                // has the PulseAudio socket, so it said "Failed to connect"
+                // on every play. READY opens the server connection.
+                if element.set_state(gst::State::Ready).is_ok() {
+                    let _ = element.set_state(gst::State::Null);
                     return Ok(element);
                 }
+                let _ = element.set_state(gst::State::Null);
+                eprintln!("lytt: audio: {name} cannot reach a sound server");
             }
             fake_sink(true)
         }
+    }
+}
+
+/// Tried in order. PulseAudio first: inside Flatpak `--socket=pulseaudio`
+/// is the sound socket, and PipeWire desktops serve it through
+/// pipewire-pulse. pipewiresink needs the PipeWire socket, which the
+/// sandbox does not have.
+pub const AUTO_SINKS: [&str; 3] = ["pulsesink", "pipewiresink", "autoaudiosink"];
+
+/// A GStreamer error for a toast. The short message alone ("Failed to
+/// connect", "Internal data stream error") says too little, so the first
+/// useful line of the debug text is added.
+pub fn describe_gst_error(message: &str, debug: Option<&str>) -> String {
+    // Debug text looks like "file.c(712): func (): /GstPlayBin:playbin0/
+    // GstPipeWireSink:pipewiresink0:\nconnection error". Keep the element
+    // name and the reason after the newline.
+    let mut lines = debug
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("");
+    let element = first
+        .rsplit_once("): ")
+        .map(|(_, path)| path)
+        .unwrap_or("")
+        .trim_end_matches(':')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit(':')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let reason = lines.collect::<Vec<_>>().join(" ");
+    let detail = match (element.is_empty(), reason.is_empty()) {
+        (true, true) if !first.contains("): ") => first.to_string(),
+        (true, true) => String::new(),
+        (false, true) => element,
+        (true, false) => reason,
+        (false, false) => format!("{element}: {reason}"),
+    };
+    let message = message.trim();
+    let base = if message.is_empty() {
+        "Playback failed".to_string()
+    } else {
+        format!("Playback failed: {message}")
+    };
+    if detail.is_empty() || detail == message {
+        base
+    } else {
+        let mut short: String = detail.chars().take(160).collect();
+        if short.len() < detail.len() {
+            short.push('…');
+        }
+        format!("{base} ({short})")
     }
 }
 
@@ -588,6 +670,30 @@ fn percent_decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pulse_is_tried_before_pipewire() {
+        // The Flatpak has the PulseAudio socket only.
+        assert_eq!(super::AUTO_SINKS[0], "pulsesink");
+        let pw = super::AUTO_SINKS.iter().position(|s| *s == "pipewiresink");
+        assert!(pw.unwrap() > 0);
+    }
+
+    #[test]
+    fn gst_errors_keep_the_useful_detail() {
+        let text = super::describe_gst_error(
+            "Failed to connect",
+            Some(
+                "../src/gst/gstpipewiresink.c(712): gst_pipewire_sink_open (): /GstPlayBin:playbin0/GstPipeWireSink:pipewiresink0:\nconnection error",
+            ),
+        );
+        assert!(text.starts_with("Playback failed: Failed to connect"));
+        assert!(text.contains("pipewiresink0: connection error"), "{text}");
+        assert_eq!(
+            super::describe_gst_error("Oops", None),
+            "Playback failed: Oops"
+        );
+    }
+
     use super::*;
     use crate::model::file_uri;
     use crate::store::Store;
