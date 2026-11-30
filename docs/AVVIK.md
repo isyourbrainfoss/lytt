@@ -579,3 +579,51 @@ PulseAudio socket.
 ### Rollback
 
 Revert `fix(subscribe): …` and `fix(playback): …`.
+
+## 0.1.2: episode details and phone usability
+
+### Why
+
+After 0.1.1 worked on the phone, using it with real subscriptions (Wolfgang
+Wee Uncut, Lex Fridman, Abels tårn, Planet Money) showed it was hard to
+use: show notes were only a tooltip, which a touch screen cannot open;
+titles were cut after a few words; there was no way to mark an episode
+played; the queue could only be reordered one step at a time from a menu;
+Preferences and OPML were hidden on the first phone page; and new episodes
+only appeared after a manual refresh.
+
+### What changed
+
+- Tapping a row opens an episode details page. The row's play button
+  still plays at once. Show notes are converted from HTML to Pango markup
+  (paragraphs, lists, bold, italic, http/https/mailto links; other tags
+  dropped), with plain text as fallback if the label rejects the markup.
+  Chapter files are fetched when the page opens, not during refresh.
+- Row titles wrap to two lines; the subtitle starts with time left.
+- The queue has drag handles (`GtkDragSource` on the handle only, so a
+  swipe on the row still scrolls) and keeps Move earlier/later.
+- `Store::mark_played` now resets the position both ways, so a
+  marked-played episode leaves Continue and starts from 0.
+- Deleting a download clears `local_path` at once and removes the file
+  when the Undo toast closes. Files in the downloads folder that no
+  episode points at are removed at startup (only when the library could
+  be read).
+- Unsubscribe moved into a show menu next to Mark all as played. It
+  deletes that show's downloaded files and stops playback of the show.
+- The sleep timer keeps its remaining time while paused.
+- Quiet refresh: 2 s after the first frame for shows older than 30 min,
+  then every 2 h. Failures go to the show page and stderr, not toasts.
+- The main menu is also in the sidebar header. Under 600 px the −10
+  button leaves the player bar (it is on Now playing).
+- Cover jobs are a priority queue: a large cover goes before list
+  thumbnails.
+
+### Files
+
+- `src/window.rs`, `src/model.rs`, `src/store.rs`, `src/covers.rs`,
+  `src/net.rs`, `src/playback.rs`, `src/style.css`
+
+### Rollback
+
+Revert `feat(ui): episode details, played state, quieter refresh and phone fixes`.
+

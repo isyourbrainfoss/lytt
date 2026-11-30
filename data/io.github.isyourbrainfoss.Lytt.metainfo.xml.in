@@ -55,6 +55,22 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.2" date="2026-11-30">
+      <description>
+        <p>Easier to use on a phone:</p>
+        <ul>
+          <li>Tap an episode to see its details: show notes with working links, chapters, date, time left, and buttons to play, queue, download, delete or mark it played.</li>
+          <li>Episode titles get two lines, and the time left is always visible.</li>
+          <li>Drag queue items by their handle to reorder them, and download from the queue.</li>
+          <li>Mark episodes played or unplayed, or a whole show at once.</li>
+          <li>Speed and the sleep timer's time left show on Now playing and on the player bar. The sleep timer pauses with playback.</li>
+          <li>Deleting a download can be undone. Unsubscribing deletes the show's downloads after asking.</li>
+          <li>Feeds refresh by themselves after start and every two hours.</li>
+          <li>The main menu with Preferences and OPML is in the sidebar too.</li>
+        </ul>
+        <p>Bug fixes: a show added by address no longer keeps the address as its title, and played episodes no longer say "0 min left".</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-11-30">
       <description>
         <p>Bug fixes:</p>
