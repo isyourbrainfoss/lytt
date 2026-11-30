@@ -6,6 +6,76 @@ The app was called Podcast GTK during development. Entries below the rename entr
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
+## 2026-11-30 — Snappy lists: one screen of rows, shell paints first
+
+### What
+
+Episode lists for a show, Continue, New, and Downloads no longer build a `GtkListBox` page of 200 rows, and they do not use `GtkListView`. GTK 4.12 through 4.24 keeps `GTK_LIST_VIEW_MAX_LIST_ITEMS` (200) list-view rows alive, plus a couple of extras, even when the viewport holds about ten. On one core that first layout was the multi-hundred-millisecond hitch.
+
+Each of those lists now stores every episode and keeps 12 to 48 row widgets, enough for the viewport plus a small buffer (`ROW_HEIGHT` is 84 CSS pixels, so a 360×720 window binds 12). Scrolling rebinds those widgets. The page shell is pushed first. Rows are bound from the frame clock's `after-paint`, so the navigation frame does not include the query. Descriptions stay off the list query (the light-list commit). The in-memory cover cache holds 128 thumbnails, and a row rebound to the same art does not decode again.
+
+Queue stays a `ListBox` so drag-to-reorder and the undo-on-delete path are unchanged. Shows stays a `ListBox`; a library of a few dozen shows does not need recycling. "Show more" is gone. `LYTT_BENCH` prints `trace: show-more absent`.
+
+`LYTT_TRACE` still prints `trace: <label>-handler <ms>` and `trace: <label> <ms>`. Show open and the first visit to New or Downloads also print `<label>-fill` for the bind after the shell frame. The paint callback is armed when the trace starts, so a fill scheduled later is not part of the shell's number.
+
+### Why
+
+Opening a subscription was slow on a Fairphone 5. Measured here on one x86 core (`taskset -c 0`), not on that phone, with a headless mutter at 360×720, `GTK_A11Y=none`, a release build, and `benchseed` of 20 shows × 300 episodes plus one show of 1500 (7500 episodes). Broadway's frame clock on GTK 4.24 does not report a real paint, so these numbers are from mutter. Median of three runs after one discarded warmup. Times are handler / painted frame, in milliseconds.
+
+Before is the list-box UI (trace commit, eager rows, page of 200). After is this tree. "Fill" is the frame that binds the visible rows. The before UI had no separate fill line: the first paint included the row build.
+
+| Action | Before, 1 core | After, 1 core | Before, 1 core + competitor | After, 1 core + competitor |
+| --- | --- | --- | --- | --- |
+| Open show | 54 / 466 | 1 / 7 | 74 / 629 | 2 / 16 |
+| Open show, rows bound | — | 5 / 35 | — | 6 / 41 |
+| Back from show | (not traced) | 0 / 2 | (not traced) | 0 / 16 |
+| Continue | 0 / 11 | 0 / 9 | 0 / 11 | 0 / 8 |
+| Queue | 3 / 42 | 1 / 29 | 4 / 55 | 3 / 37 |
+| New | 44 / 428 | 0 / 8 | 62 / 575 | 0 / 17 |
+| New, rows bound | — | 17 / 38 | — | 22 / 50 |
+| Show more | 96 / 754 | absent | 130 / 1018 | absent |
+| Shows | 4 / 25 | 2 / 18 | 5 / 29 | 1 / 20 |
+| Downloads | 0 / 23 | 0 / 4 | 0 / 23 | 0 / 18 |
+| Downloads, rows bound | — | 0 / 5 | — | 0 / 8 |
+| Episode details | 1 / 48 | 0 / 13 | 3 / 61 | 0 / 14 |
+| Episode details, filled | — | 0 / 29 | — | 1 / 40 |
+| Back from episode | (not traced) | 0 / 8 | (not traced) | 0 / 14 |
+| Now playing | 1 / 16 | 1 / 16 | 1 / 35 | 1 / 18 |
+| Play | 3 / 3 | 3 / 7 | 4 / 15 | 4 / 6 |
+| Search results | 1 / 7 | 1 / 9 | 3 / 9 | 1 / 10 |
+
+The 1500-episode show query plus binding 12 rows is the 5 ms fill handler, under the 10 ms line, so it stays on the main thread. The New list is every unplayed episode (about 7500 here) and its fill handler is 17 ms; the rows are on screen at 38 ms. No worker was added.
+
+Screenshot capture (`LYTT_CAPTURE`) still fills the requested view synchronously and still waits until cover art is idle. It was not run here: there is no Xvfb. Drag-to-reorder was not exercised; that code path is the old queue list. Touch scrolling was not exercised.
+
+### Files
+
+- `src/episode_list.rs`
+- `src/window.rs`
+- `src/interact.rs`
+- `src/covers.rs`
+- `src/style.css`
+- `src/main.rs`
+
+### sha256
+
+| File | sha256 |
+| --- | --- |
+| `src/episode_list.rs` | `f538ea226ec46e3eeebfb8d6e483ffed2065a038347e2d84e2e1774c871f1859` |
+| `src/window.rs` | `2cd4bc2490a14035104c5bf7951d14f12b95702d1aee845fbaa56d501ef3e384` |
+| `src/interact.rs` | `82cf06ecd8df9f4a3da4ebf27d282f76972c880b90f776cc78b2233f68ac77be` |
+| `src/covers.rs` | `0d0eab652bd5f3e5797fcc929b0d7df509d067c4178553ce6a1ee183f406b335` |
+| `src/style.css` | `102da31a513860a2b36bd6c8c512edf37c87c1ad61d61e50c0579c033535422f` |
+| `src/main.rs` | `04fe9f9f29775ad93a1f24d13b7cbee36431ae0af7f89cd90266783eea68b288` |
+
+### Off switch
+
+None. `LYTT_TRACE` and `LYTT_BENCH` only print timings.
+
+### Rollback
+
+Revert the recycle commit. The light episode-list query can stay; list rows never needed the description column. Queue order and saved positions are untouched.
+
 ## 2026-11-30 — Battery: no idle timers, release a paused audio device
 
 ### What

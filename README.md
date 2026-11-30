@@ -62,15 +62,17 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`LYTT_TRACE=1` prints `trace: <label>-handler <ms>` (time inside the handler) and `trace: <label> <ms>` (time until the next painted frame) for opening a show, going back, switching views, episode details, play, Show more, subscribe search results, Now playing, and cover-art apply. Unset, it prints nothing.
+`LYTT_TRACE=1` prints `trace: <label>-handler <ms>` (time inside the handler) and `trace: <label> <ms>` (time until the next painted frame) for opening a show, going back, switching views, episode details, play, subscribe search results, and Now playing. Opening a show and the first visit to New or Downloads also print `<label>-fill` for binding the visible rows after that shell frame. There is no Show more row; the bench prints `trace: show-more absent`. A cover that is already decoded does not print `cover-apply`. Unset, the trace prints nothing.
 
-`LYTT_BENCH=1` turns that trace on and, after the first frame, drives the same actions on the library in `LYTT_DATA_DIR`, then quits. Seed a library with `cargo run --release --example benchseed -- <dir> 20 300 1500` (the last number is an extra show of that many episodes). One headless run:
+`LYTT_BENCH=1` turns that trace on and, after the first frame, drives the same actions on the library in `LYTT_DATA_DIR`, then quits. It does not refresh feeds. Seed a library with `cargo run --release --example benchseed -- <dir> 20 300 1500` (the last number is an extra show of that many episodes).
+
+Frame times need a compositor that paints on a vsync clock. On GTK 4.24, `gtk4-broadwayd` reports `after-paint` about a second late unless a Broadway client is connected, and a client that speaks the whole protocol crashes the daemon. Handler times from Broadway match a real compositor; paint times do not. One headless run:
 
 ```sh
-gtk4-broadwayd :5 &
-GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 LYTT_SIZE=360x720 \
-  LYTT_DATA_DIR=<dir> LYTT_CACHE_DIR=<cache> LYTT_BENCH=1 \
-  target/release/lytt
+mutter --headless --no-x11 --wayland-display lyttbench --virtual-monitor 360x720
+GDK_BACKEND=wayland WAYLAND_DISPLAY=lyttbench LYTT_SIZE=360x720 \
+  LYTT_DATA_DIR=<dir> LYTT_CACHE_DIR=<cache> LYTT_BENCH=1 GTK_A11Y=none \
+  taskset -c 0 target/release/lytt
 ```
 
 Screenshots of the demo library (needs a display, or `xvfb-run`):
