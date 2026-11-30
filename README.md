@@ -7,6 +7,8 @@ Podcast GTK is a small GTK 4 / libadwaita podcast player. The command is `podcas
 
 It is written for GTK 4.12 and libadwaita 1.5 so a GNOME 51 Flatpak stays in range. It is a new program. It is not a fork of GNOME Podcasts. Feed parsing, the queue rules and the played threshold are original. GNOME Podcasts (GPL-3.0-or-later) was read for ideas only; no file and no substantial function was copied from it.
 
+Cover art is shown on lists, on the player bar, and large on Now playing. The blurred backdrop, the rounded cover and the transport row take their idea from [Gelly](https://github.com/Fingel/gelly) (GPL-3.0-or-later), a Jellyfin music client. That backdrop was reimplemented for this GTK 4.12 floor. No Gelly source was copied.
+
 ## Why it exists
 
 On 2026-11-29 the podcast app on the lab phone had three gaps:
@@ -22,7 +24,8 @@ Podcast GTK stores the current episode and a position for every episode, restore
 - Remembers the last episode and the position across close and kill. Positions are written every few seconds while audio is moving, and on pause, seek, skip, speed change, stop, end of stream, window close and shutdown. The database uses SQLite WAL with `synchronous=FULL`.
 - An episode becomes played at 95% of its duration or when 30 seconds are left, whichever comes first. Pressing play does not mark it played.
 - Queue: add, add next, move up, move down, remove. The queue is stored. When playback of a queue item reaches the end, the next item starts.
-- Views: Continue (started, not played), Queue, New (unplayed), Shows, Downloads. Under 600 px the sidebar collapses to one pane. The player bar stays at the bottom. Tap the title on the bar to open Now playing.
+- Views: Continue (started, not played), Queue, New (unplayed), Shows, Downloads. Under 600 px the sidebar collapses to one pane. The player bar stays at the bottom, with a small cover and a thin seek line along its top edge. Tap the title on the bar to open Now playing.
+- Cover art on every list row (including Apple Podcasts search results), in the player bar, and large on Now playing. An episode picture wins; otherwise the show picture is used. Search artwork is kept when the feed has no image. Pictures are scaled off the UI thread and cached as PNG under `$XDG_CACHE_HOME/podcast-gtk/art/` (or `PODCAST_GTK_CACHE_DIR`). Now playing can draw that cover, blurred, behind the page. Turn the blur off under Preferences, or set `PODCAST_GTK_NO_BLUR`.
 - Subscribe with an RSS or Atom URL, search Apple Podcasts, import OPML (including a GNOME Podcasts export) and export OPML. Feed refresh runs off the UI thread.
 - Playback through GStreamer `playbin`: play, pause, seek, skip back (default 10 seconds) and forward (default 30 seconds), speed from 0.5× to 2×, chapters when the feed or a local file has them, stream or download.
 - MPRIS as `org.mpris.MediaPlayer2.PodcastGtk` (and an instance name) so a lock screen or Bluetooth device can play, pause, seek and skip.

@@ -4,6 +4,67 @@ Deviations and decisions for Podcast GTK. Each entry records what changed, why, 
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
+## 2026-11-30 — Cover art, and a blurred Now playing page inspired by Gelly
+
+### What
+
+Episode and show covers are stored on `shows.image_url` and `episodes.image_url`. Both columns were already in the schema. Opening an older database adds them if they are missing. A feed refresh writes a new picture, and an empty feed value does not wipe a picture that is already stored. Subscribing from Apple Podcasts search calls `subscribe_with_art` with `artworkUrl600`, and that value stays until a feed actually provides a show image.
+
+`src/art.rs` is GTK-free apart from the `ui`-feature decode path. The cache file name is FNV-1a 64 of the URL plus the target edge (`<16 hex>-<edge>.png`). `std::collections::hash_map::DefaultHasher` is not used, because it is not stable across Rust versions. The directory is `$XDG_CACHE_HOME/podcast-gtk/art`, then `~/.cache/podcast-gtk/art`. `PODCAST_GTK_CACHE_DIR`, when set and non-empty, is the directory itself. In a Flatpak, `XDG_CACHE_HOME` is already per-app. Two sizes are written: 96 px (the HiDPI source for a 48 px row) and 600 px. Decode uses `gdk_pixbuf` from the gtk4 crate: fit, centre-crop to a square, never upscale. HTTP uses the existing `ureq` client with a 15 second timeout and a 10 MB cap. `file://` and absolute paths are read from disk, which is how the demo library avoids the network.
+
+The UI keeps one worker thread. The main loop polls it every 50 ms, the same shape as feed refresh. A hit in the memory cache (36 textures, keyed by URL and edge) or an existing PNG is applied immediately and is not downloaded again. In-flight requests for the same URL and edge are de-duplicated. A failed URL becomes the placeholder tile (`audio-x-generic-symbolic` on `alpha(@accent_bg_color, 0.15)`) and does not raise a toast.
+
+Rows in Continue, Queue, New, Shows, Downloads and the subscribe search list show a 48 px rounded thumbnail. The player bar shows a 44 px cover to the left of the title. Now playing shows a 280 px rounded card (12 px radius, soft shadow). The current episode's row uses `alpha(@accent_bg_color, 0.08)` and a 4 px accent pill.
+
+The Now playing blur follows Gelly's approach and is a reimplementation. Gelly is GPL-3.0-or-later (https://github.com/Fingel/gelly). No Gelly source was copied. On each cover change, and again when the page size or the light/dark scheme changes, the window renderer snapshots the cover once with opacity baked in and a blur radius of 80, via `render_texture`. That texture is painted behind the page. A second texture cross-fades over it in 500 ms with `adw::TimedAnimation` and `EaseOutCubic` (`Easing::EaseOut` needs libadwaita 1.7, which is above this floor). Dark scheme opacity is 0.22. Light scheme opacity is 0.30. Screenshot mode and `gtk-enable-animations = false` snap the fade. The blur is only on the Now playing page, not behind the whole window, so a 360 px list stays readable. Chapter lists on that page use `alpha(@card_bg_color, 0.6)`. GTK 4.12 has no `color-mix()` and no `:root` variables. The stylesheet does not use the `dimmed` class. It uses `dim-label`. CSS is loaded with `gtk::CssProvider::load_from_string` from `include_str!("style.css")`.
+
+The window's minimum size is 360×294 so `AdwApplicationWindow` has a minimum. The 600 px breakpoint is unchanged. The player bar's top edge is a thin seekable scale (no separate slider knob; the trough grows on hover). "Play next" uses `media-playlist-consecutive-symbolic`.
+
+The demo library points at three CC0 geometric PNGs in `data/demo/` through `file://`. Winter market has no picture, and Long Stories has no show picture, so that row shows the placeholder. `build-aux/screenshots.sh` still takes the same 24 shots. Each process waits until the art queue is idle and, on Now playing with blur enabled, until the blurred texture matches the page, for up to 8 seconds. The script's per-shot timeout is 40 seconds. Screenshots were not rendered on this desk: there is no Xvfb here.
+
+### Why
+
+The owner asked to put cover images in both places (the lists and Now playing), to make the app prettier with some blur, and to borrow style from Gelly.
+
+### Files
+
+- `src/art.rs`
+- `src/covers.rs`
+- `src/style.css`
+- `src/window.rs`
+- `src/store.rs`
+- `src/net.rs`
+- `src/model.rs`
+- `src/main.rs`
+- `src/lib.rs`
+- `tests/library.rs`
+- `data/demo/`
+- `build-aux/screenshots.sh`
+- `README.md`
+
+### sha256
+
+| File | sha256 |
+|---|---|
+| `src/art.rs` | `0641b4e870a9aaff123bdd4f3b93eee8e75a115cdc7150dba07f54e9437061d9` |
+| `src/covers.rs` | `2c22e9ba64173d30512703b42fe6b4b5ec8c46b0eb5218f310284a91e6719a59` |
+| `src/style.css` | `cf27b64def3113fb34cfe4ff4d6f73dc11f5dbf42daf000fdb6041097fd7c6e5` |
+| `src/window.rs` | `f32338f7097815e5de31cfd798860d08b16d889bd5478184bdd0c33c909d67ac` |
+| `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
+| `src/net.rs` | `2545872437be128b272fa3a4317fc6019d4b42b3b8cf1e57b9b38dbe1d2729fa` |
+| `data/demo/news.png` | `cc996687a57540703c4faf709b3205ba3f2015b54aa613657990ba9ed1954cf4` |
+| `data/demo/harbour.png` | `3aaec435d53ed913ba3596e2c29f088d9b2f8aa39f790c2a81cf8c1decd3cad0` |
+| `data/demo/home.png` | `8f74e6801732507a9064a2cf2cc986953b668473141ae60f0d2d10b55a13a800` |
+| `README.md` | `4c29ceaef323135229357ec198ef6ccaac24b183a10fa979162de65173eefc5c` |
+
+### Off switch
+
+`PODCAST_GTK_NO_BLUR` forces the blurred backdrop off and disables the Preferences switch. Preferences → Appearance → Blurred background stores `blur_background` as `1` or `0`. The default is on. Either switch only hides the backdrop. Covers in the lists, the player bar and the Now playing card stay.
+
+### Rollback
+
+Revert the cover-art commits. The database columns can stay; they are empty when no picture was saved. Delete `$XDG_CACHE_HOME/podcast-gtk/art/` (or `PODCAST_GTK_CACHE_DIR`) to drop cached PNGs. Nothing outside this app reads them.
+
 ## 2026-11-30 — New app, not a fork of GNOME Podcasts
 
 ### What
