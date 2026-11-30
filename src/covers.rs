@@ -54,7 +54,21 @@ fn cover_slot(size: i32, icon: i32, card: bool) -> CoverSlot {
     placeholder.set_valign(gtk::Align::Center);
     overlay.set_child(Some(&picture));
     overlay.add_overlay(&placeholder);
-    tile.append(&overlay);
+    // A Picture's natural size is its texture's size, so a 96 px thumbnail
+    // texture would push the slot past `size`. Clamp both axes to the slot.
+    let clamp_v = adw::Clamp::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .maximum_size(size)
+        .tightening_threshold(size)
+        .child(&overlay)
+        .build();
+    let clamp_h = adw::Clamp::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .maximum_size(size)
+        .tightening_threshold(size)
+        .child(&clamp_v)
+        .build();
+    tile.append(&clamp_h);
     let root: gtk::Widget = if card {
         let outer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         outer.add_css_class("card");

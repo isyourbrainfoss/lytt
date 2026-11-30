@@ -262,6 +262,10 @@ impl Window {
         ));
         let collapsed = true.to_value();
         breakpoint.add_setter(&split, "collapsed", Some(&collapsed));
+        // On a phone the thin progress line already shows where you are; give
+        // the episode title the room instead of the position label.
+        let hidden = false.to_value();
+        breakpoint.add_setter(&bar.position, "visible", Some(&hidden));
         win.add_breakpoint(breakpoint);
 
         let subscribe_dialog = subscribe_dialog();
@@ -2110,6 +2114,9 @@ fn player_bar() -> Bar {
     position.add_css_class("numeric");
     position.add_css_class("caption");
     position.add_css_class("dim-label");
+    for button in [&back, &play, &forward] {
+        button.set_valign(gtk::Align::Center);
+    }
     row.append(&cover.root);
     row.append(&text_btn);
     row.append(&back);

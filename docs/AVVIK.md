@@ -47,9 +47,9 @@ The owner asked to put cover images in both places (the lists and Now playing), 
 | File | sha256 |
 |---|---|
 | `src/art.rs` | `0641b4e870a9aaff123bdd4f3b93eee8e75a115cdc7150dba07f54e9437061d9` |
-| `src/covers.rs` | `2c22e9ba64173d30512703b42fe6b4b5ec8c46b0eb5218f310284a91e6719a59` |
+| `src/covers.rs` | `c36066abda241b353a53ccaf34c6260cdb19b034d694fb95c46eea41c6e59f0e` |
 | `src/style.css` | `cf27b64def3113fb34cfe4ff4d6f73dc11f5dbf42daf000fdb6041097fd7c6e5` |
-| `src/window.rs` | `f32338f7097815e5de31cfd798860d08b16d889bd5478184bdd0c33c909d67ac` |
+| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
 | `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
 | `src/net.rs` | `2545872437be128b272fa3a4317fc6019d4b42b3b8cf1e57b9b38dbe1d2729fa` |
 | `data/demo/news.png` | `cc996687a57540703c4faf709b3205ba3f2015b54aa613657990ba9ed1954cf4` |
@@ -89,7 +89,7 @@ GNOME Podcasts requires GTK 4.15.3 and libadwaita 1.8, which is outside the GNOM
 | File | sha256 |
 |---|---|
 | `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `README.md` | `825764aa20e3a33e2c05c3af92bc7e687664010ae72c23e55bd4191d42e5b1d6` |
+| `README.md` | `4c29ceaef323135229357ec198ef6ccaac24b183a10fa979162de65173eefc5c` |
 | `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `f7fc35b2daf688c609fbded6406d94c152425d9d2fe14e1ad929b30747b445dc` |
 
 ### Off switch
@@ -131,8 +131,8 @@ A kill between flushes must not drop the last committed position. WAL plus a ful
 | File | sha256 |
 |---|---|
 | `src/playback.rs` | `cd735022aa10dd10784ba1877a6413a2e14452a7896bb4d9b752b1c406fb6880` |
-| `src/store.rs` | `46f9e5b317d65587a753165aa632cd6061d3d1792e259883c4c1e73313129192` |
-| `src/window.rs` | `901d5a17f46971250e82f6513b328a28707028377c1b8abe73c19456b2c22ff7` |
+| `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
+| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
 
 ### Off switch
 
@@ -174,7 +174,7 @@ On Phosh, the device can suspend after the screen locks, which stops audio in an
 |---|---|
 | `src/inhibit.rs` | `8d7d474d99723847ccde54e8f5f88da08699bf50494d714de696f6d62b44aa5c` |
 | `src/mpris.rs` | `1b632cb040cf60915cb273c12b5ccd6b4bd3591370f1a168d527e9463ec827b4` |
-| `src/window.rs` | `901d5a17f46971250e82f6513b328a28707028377c1b8abe73c19456b2c22ff7` |
+| `src/window.rs` | `78e09783d4b669f5d1f1e0b18e9882b0d5f55b78f532309464828674b5136211` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 
 ### Off switch
