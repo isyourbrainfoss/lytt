@@ -1,7 +1,7 @@
-# Lytt
-
 > **Note**
 > This is very experimental. Assume nothing here is written, or necessarily read through or fully understood, by a human unless stated, and that includes this text. Use it at your own risk, but you're encouraged to reuse any parts you find useful. The human work here is mainly ideas, testing in reality, and persistence with a vision.
+
+# Lytt
 
 It was called Podcast GTK during development.
 
@@ -73,17 +73,17 @@ Pictures land in `screenshots/` as `phone-360x720-<view>-<scheme>.png` and `desk
 
 The manifest is `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json` (GNOME 51, rust-stable 26.08, vendored Cargo sources, offline build).
 
-**Not published yet.** From v0.1.0 on, once that tag has been built and imported, install from the isyourbrainfoss remote (this is not Flathub):
+Published from v0.1.0 on in the signed isyourbrainfoss remote (this is not Flathub). The GNOME 51 runtime comes from Flathub, so the `flathub` remote must already be configured:
 
 ```sh
 flatpak remote-add --user --if-not-exists isyourbrainfoss \
   https://isyourbrainfoss.github.io/flatpak/isyourbrainfoss.flatpakrepo
-flatpak install isyourbrainfoss io.github.isyourbrainfoss.Lytt
+flatpak install --user isyourbrainfoss io.github.isyourbrainfoss.Lytt
 ```
 
 The remote site is https://isyourbrainfoss.github.io/flatpak/. A snippet for that repo's `apps.yml` is in `docs/apps.yml.snippet`.
 
-A bundle from the GitHub Release installs without the remote (the phone wants the aarch64 build):
+A bundle from the [GitHub Release](https://github.com/isyourbrainfoss/lytt/releases/latest) installs without the remote, but then gets no updates (the phone wants the aarch64 build):
 
 ```sh
 flatpak install --user ./io.github.isyourbrainfoss.Lytt-aarch64.flatpak
