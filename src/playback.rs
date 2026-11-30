@@ -218,6 +218,21 @@ pub fn resume_reopens(state: Sink) -> bool {
     matches!(state, Sink::Released)
 }
 
+/// Queue order after dropping `dragged` onto `onto`: dragging down lands
+/// after the target, dragging up lands before it.
+pub fn move_in_order(ids: &[i64], dragged: i64, onto: i64) -> Vec<i64> {
+    let mut out = ids.to_vec();
+    let (Some(from), Some(to)) = (
+        ids.iter().position(|id| *id == dragged),
+        ids.iter().position(|id| *id == onto),
+    ) else {
+        return out;
+    };
+    let item = out.remove(from);
+    out.insert(to, item);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +409,14 @@ mod tests {
         assert!(!should_inhibit(true, true));
         assert!(!should_inhibit(false, false));
         assert!(!should_inhibit(false, true));
+    }
+
+    #[test]
+    fn drop_reorders_queue() {
+        let ids = [1, 2, 3, 4];
+        assert_eq!(move_in_order(&ids, 1, 3), vec![2, 3, 1, 4]);
+        assert_eq!(move_in_order(&ids, 4, 2), vec![1, 4, 2, 3]);
+        assert_eq!(move_in_order(&ids, 2, 2), vec![1, 2, 3, 4]);
+        assert_eq!(move_in_order(&ids, 9, 2), vec![1, 2, 3, 4]);
     }
 }

@@ -231,6 +231,276 @@ pub fn decode_entities(input: &str) -> String {
     out
 }
 
+/// Show notes as Pango markup for a wrapping label: paragraphs and line
+/// breaks kept, list items bulleted, bold/italic kept, links clickable
+/// (http, https and mailto only), every other tag dropped. Bare URLs in the
+/// text become links too.
+pub fn notes_markup(html: &str) -> String {
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut open_link = false;
+    let mut skip = false;
+    let mut rest = html;
+    let flush = |text: &mut String, out: &mut String, in_link: bool| {
+        if text.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(text);
+        let collapsed = collapse_spaces(&decoded);
+        if in_link {
+            out.push_str(&escape_markup(&collapsed));
+        } else {
+            out.push_str(&linkify(&collapsed));
+        }
+        text.clear();
+    };
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            text.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let tag = &rest[start + 1..start + end];
+        rest = &rest[start + end + 1..];
+        if skip {
+            text.clear();
+        }
+        flush(&mut text, &mut out, open_link);
+        let lower = tag.trim().to_ascii_lowercase();
+        let closing = lower.starts_with('/');
+        let name: String = lower
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match (name.as_str(), closing) {
+            ("script" | "style", false) => skip = true,
+            ("script" | "style", true) => skip = false,
+            ("br", _) => out.push('\n'),
+            (
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "blockquote",
+                _,
+            ) => push_break(&mut out, 2),
+            ("li", false) => {
+                push_break(&mut out, 1);
+                out.push_str("• ");
+            }
+            ("b" | "strong", false) => out.push_str("<b>"),
+            ("b" | "strong", true) => out.push_str("</b>"),
+            ("i" | "em", false) => out.push_str("<i>"),
+            ("i" | "em", true) => out.push_str("</i>"),
+            ("a", false) => {
+                if let Some(href) = attr_value(tag, "href").filter(|h| safe_link(h)) {
+                    if open_link {
+                        out.push_str("</a>");
+                    }
+                    out.push_str(&format!(
+                        "<a href=\"{}\">",
+                        escape_markup(&decode_entities(&href))
+                    ));
+                    open_link = true;
+                }
+            }
+            ("a", true) if open_link => {
+                out.push_str("</a>");
+                open_link = false;
+            }
+            _ => {}
+        }
+    }
+    if !skip {
+        text.push_str(rest);
+    }
+    flush(&mut text, &mut out, open_link);
+    if open_link {
+        out.push_str("</a>");
+    }
+    balance_tags(&tidy_breaks(&out))
+}
+
+fn collapse_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = true;
+        } else {
+            if space {
+                out.push(' ');
+            }
+            space = false;
+            out.push(c);
+        }
+    }
+    if space {
+        out.push(' ');
+    }
+    out
+}
+
+fn push_break(out: &mut String, count: usize) {
+    let have = out.chars().rev().take_while(|c| *c == '\n').count();
+    if out.trim().is_empty() {
+        return;
+    }
+    for _ in have..count {
+        out.push('\n');
+    }
+}
+
+fn tidy_breaks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').map(str::trim).collect();
+    let mut out = String::new();
+    let mut blank = 0;
+    for line in lines {
+        if line.is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out
+}
+
+/// Drop unmatched <b>/<i> so Pango never rejects the whole string.
+fn balance_tags(markup: &str) -> String {
+    let mut out = markup.to_string();
+    for tag in ["b", "i"] {
+        let open = out.matches(&format!("<{tag}>")).count();
+        let close = out.matches(&format!("</{tag}>")).count();
+        if open != close {
+            out = out
+                .replace(&format!("<{tag}>"), "")
+                .replace(&format!("</{tag}>"), "");
+        }
+    }
+    out
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(pos) = lower[search..].find(name) {
+        let at = search + pos;
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let after = lower[at + name.len()..].trim_start();
+        if before_ok && after.starts_with('=') {
+            let raw_after = tag[at + name.len()..].trim_start()[1..].trim_start();
+            let value = match raw_after.chars().next() {
+                Some(q @ ('"' | '\'')) => raw_after[1..].split(q).next().unwrap_or(""),
+                _ => raw_after.split_whitespace().next().unwrap_or(""),
+            };
+            return Some(value.trim().to_string());
+        }
+        search = at + name.len();
+    }
+    None
+}
+
+fn safe_link(href: &str) -> bool {
+    let lower = href.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// Escape `&`, `<`, `>`, `"` and `'` for Pango markup.
+pub fn escape_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape plain text and turn bare http(s) URLs into links.
+fn linkify(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let next = ["https://", "http://"]
+            .iter()
+            .filter_map(|p| rest.find(p))
+            .min();
+        let Some(start) = next else {
+            out.push_str(&escape_markup(rest));
+            break;
+        };
+        out.push_str(&escape_markup(&rest[..start]));
+        let tail = &rest[start..];
+        let mut end = tail
+            .find(|c: char| c.is_whitespace() || c == '<' || c == '"')
+            .unwrap_or(tail.len());
+        while end > 0 && tail[..end].ends_with(['.', ',', ')', ';', ':', '!', '?']) {
+            end -= 1;
+        }
+        let url = &tail[..end];
+        let escaped = escape_markup(url);
+        out.push_str(&format!("<a href=\"{escaped}\">{escaped}</a>"));
+        rest = &tail[end..];
+    }
+    out
+}
+
+/// "18 Nov 2026" for a Unix time, in UTC (a feed date is a day, not a moment).
+pub fn format_date(unix: i64) -> String {
+    if unix <= 0 {
+        return String::new();
+    }
+    let days = unix.div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{d} {} {y}", MONTHS[(m - 1) as usize])
+}
+
+/// Time left as "1 h 5 min left" / "12 min left", or the length when unstarted.
+pub fn time_left(position_ms: i64, duration_ms: Option<i64>) -> Option<String> {
+    let duration = duration_ms.filter(|d| *d > 0)?;
+    let left = if position_ms > 0 {
+        (duration - position_ms).max(0)
+    } else {
+        duration
+    };
+    let minutes = (left + 59_999) / 60_000;
+    let text = if minutes >= 60 {
+        let (h, m) = (minutes / 60, minutes % 60);
+        if m == 0 {
+            format!("{h} h")
+        } else {
+            format!("{h} h {m} min")
+        }
+    } else {
+        format!("{minutes} min")
+    };
+    Some(if position_ms > 0 {
+        format!("{text} left")
+    } else {
+        text
+    })
+}
+
 pub fn format_clock(ms: i64) -> String {
     let total = (ms.max(0) / 1000) as u64;
     let h = total / 3600;
@@ -305,6 +575,40 @@ pub fn show_page_state(episodes: usize, refreshing: bool, error: Option<&str>) -
 #[cfg(test)]
 mod show_page_tests {
     use super::*;
+
+    #[test]
+    fn notes_markup_keeps_structure_and_links() {
+        let html = "<p dir=\"ltr\"><strong>&laquo;Hei&raquo;</strong> Tips: <a href=\"https://wtv.no/x?a=1&amp;b=2\">her</a></p><ul><li>En</li><li>To &amp; tre</li></ul><script>bad()</script><p>Se https://omny.fm/listener.</p>";
+        let m = notes_markup(html);
+        assert!(
+            m.starts_with("<b>«Hei»</b> Tips: <a href=\"https://wtv.no/x?a=1&amp;b=2\">her</a>"),
+            "{m}"
+        );
+        assert!(m.contains("\n\n• En\n• To &amp; tre"), "{m}");
+        assert!(
+            m.contains("<a href=\"https://omny.fm/listener\">https://omny.fm/listener</a>."),
+            "{m}"
+        );
+        assert!(!m.contains("script"));
+        // Unsafe schemes are dropped, the text is kept.
+        assert_eq!(notes_markup("<a href=\"javascript:x()\">x</a>"), "x");
+        // Unbalanced tags never reach Pango.
+        assert_eq!(notes_markup("<b>open"), "open");
+        assert_eq!(notes_markup("1 < 2 & 3"), "1 &lt; 2 &amp; 3");
+    }
+
+    #[test]
+    fn dates_and_time_left() {
+        assert_eq!(format_date(1_795_572_000), "25 Nov 2026");
+        assert_eq!(format_date(0), "");
+        assert_eq!(format_date(951_782_400), "29 Feb 2000");
+        assert_eq!(time_left(0, Some(5_844_000)).unwrap(), "1 h 38 min");
+        assert_eq!(
+            time_left(5_000_000, Some(5_844_000)).unwrap(),
+            "15 min left"
+        );
+        assert_eq!(time_left(0, None), None);
+    }
 
     #[test]
     fn plain_text_decodes_norwegian_and_numeric_entities() {

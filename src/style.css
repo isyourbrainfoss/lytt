@@ -94,3 +94,16 @@ list.boxed-list.np-sheet {
 picture.np-blur {
   background-color: transparent;
 }
+
+/* Show name on the episode details page: a link-like button that lines up
+   with the title above it. */
+button.details-show {
+  padding: 2px 0;
+  min-height: 0;
+  font-weight: normal;
+}
+
+.player-bar button.flat {
+  padding-left: 8px;
+  padding-right: 8px;
+}

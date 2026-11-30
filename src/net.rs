@@ -208,6 +208,22 @@ pub fn remove_partials(dir: &Path) -> usize {
     removed
 }
 
+/// Delete plain files in `dir` that no episode points at. Returns how many.
+pub fn remove_orphans(dir: &Path, keep: &std::collections::HashSet<std::path::PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if is_file && !keep.contains(&path) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Whether a stream that is starting should also be kept on disk.
 pub fn should_keep_stream(enabled: bool, uri: &str, has_local_file: bool, in_flight: bool) -> bool {
     enabled
@@ -321,5 +337,22 @@ mod tests {
         assert!(!should_keep_stream(true, url, true, false));
         assert!(!should_keep_stream(true, url, false, true));
         assert!(!should_keep_stream(true, "file:///tmp/a.mp3", false, false));
+    }
+
+    #[test]
+    fn orphans_go_and_kept_files_stay() {
+        let dir = std::env::temp_dir().join(format!("lytt-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let kept = dir.join("1.mp3");
+        let orphan = dir.join("2.mp3");
+        std::fs::write(&kept, b"a").unwrap();
+        std::fs::write(&orphan, b"b").unwrap();
+        let keep = std::collections::HashSet::from([kept.clone()]);
+        assert_eq!(remove_orphans(&dir, &keep), 1);
+        assert!(kept.exists());
+        assert!(!orphan.exists());
+        assert!(dir.join("sub").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

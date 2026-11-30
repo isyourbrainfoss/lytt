@@ -309,10 +309,60 @@ impl Store {
         Ok(())
     }
 
+    /// Mark every episode of a show played. Returns how many changed.
+    pub fn mark_show_played(&self, show_id: i64) -> Result<usize> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE episodes SET played = 1, position_ms = 0 WHERE show_id = ?1 AND played = 0",
+            params![show_id],
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Shows whose last successful refresh is older than `max_age_secs`
+    /// (or that were never refreshed).
+    pub fn shows_needing_refresh(&self, max_age_secs: i64) -> Result<Vec<Show>> {
+        let cutoff = unix_now() - max_age_secs.max(0);
+        let stale: std::collections::HashSet<i64> = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM shows WHERE last_refresh <= ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cutoff], |row| row.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        Ok(self
+            .shows()?
+            .into_iter()
+            .filter(|show| stale.contains(&show.id))
+            .collect())
+    }
+
+    /// Downloaded files of one show, as (episode id, path).
+    pub fn downloads_for_show(&self, show_id: i64) -> Result<Vec<(i64, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, local_path FROM episodes \
+                 WHERE show_id = ?1 AND local_path IS NOT NULL AND local_path != ''",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![show_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn mark_played(&self, episode_id: i64, played: bool) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE episodes SET played = ?1 WHERE id = ?2",
+            // Either way the episode starts from the top next time, and it
+            // leaves Continue.
+            "UPDATE episodes SET played = ?1, position_ms = 0 WHERE id = ?2",
             params![i64::from(played), episode_id],
         )
         .map_err(|e| e.to_string())?;
@@ -1358,5 +1408,90 @@ mod tests {
         // Indexes already exist, so this open does not create them again.
         let _again = Store::open(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn store_with_show(tag: &str, count: i64) -> (Store, i64, Vec<Episode>) {
+        let dir =
+            std::env::temp_dir().join(format!("lytt-{tag}-{}-{}", std::process::id(), unix_now()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe(&format!("https://example.com/{tag}.xml"), tag)
+            .unwrap();
+        let episodes = (0..count)
+            .map(|index| ParsedEpisode {
+                guid: format!("g{index}"),
+                title: format!("Episode {index}"),
+                description: String::new(),
+                audio_url: format!("https://example.com/{index}.mp3"),
+                mime: "audio/mpeg".into(),
+                duration_ms: Some(3_600_000),
+                published: 1_700_000_000 + index,
+                image_url: String::new(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            })
+            .collect();
+        store
+            .apply_feed(
+                show,
+                &ParsedFeed {
+                    title: tag.into(),
+                    description: String::new(),
+                    site_url: String::new(),
+                    image_url: String::new(),
+                    author: String::new(),
+                    episodes,
+                },
+            )
+            .unwrap();
+        let eps = store.episodes_for_show(show).unwrap();
+        (store, show, eps)
+    }
+
+    #[test]
+    fn marking_played_resets_position_both_ways() {
+        let (store, _, eps) = store_with_show("mark", 2);
+        let id = eps[0].id;
+        store.save_position(id, 600_000, false, 1.0).unwrap();
+        store.mark_played(id, true).unwrap();
+        let episode = store.episode(id).unwrap().unwrap();
+        assert!(episode.played);
+        assert_eq!(episode.position_ms, 0);
+        store.save_position(id, 60_000, false, 1.0).unwrap();
+        store.mark_played(id, false).unwrap();
+        let episode = store.episode(id).unwrap().unwrap();
+        assert!(!episode.played);
+        assert_eq!(episode.position_ms, 0);
+    }
+
+    #[test]
+    fn mark_show_played_counts_only_unplayed() {
+        let (store, show, eps) = store_with_show("markall", 3);
+        store.mark_played(eps[0].id, true).unwrap();
+        store.save_position(eps[1].id, 90_000, false, 1.0).unwrap();
+        assert_eq!(store.mark_show_played(show).unwrap(), 2);
+        assert_eq!(store.mark_show_played(show).unwrap(), 0);
+        for episode in store.episodes_for_show(show).unwrap() {
+            assert!(episode.played);
+            assert_eq!(episode.position_ms, 0);
+        }
+    }
+
+    #[test]
+    fn stale_shows_and_show_downloads() {
+        let (store, show, eps) = store_with_show("stale", 2);
+        // Just refreshed by apply_feed.
+        assert!(store.shows_needing_refresh(1800).unwrap().is_empty());
+        assert_eq!(store.shows_needing_refresh(0).unwrap().len(), 1);
+        assert_eq!(store.shows_needing_refresh(0).unwrap()[0].id, show);
+        assert!(store.downloads_for_show(show).unwrap().is_empty());
+        store
+            .set_local_path(eps[1].id, Some("/tmp/lytt-stale.mp3"))
+            .unwrap();
+        assert_eq!(
+            store.downloads_for_show(show).unwrap(),
+            vec![(eps[1].id, "/tmp/lytt-stale.mp3".to_string())]
+        );
     }
 }

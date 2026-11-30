@@ -14,8 +14,8 @@ use lytt::art;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 
 const MEMORY_CAP: usize = 36;
 
@@ -31,6 +31,10 @@ pub fn thumb_cover() -> CoverSlot {
 
 pub fn bar_cover() -> CoverSlot {
     cover_slot(44, 22, false)
+}
+
+pub fn detail_cover() -> CoverSlot {
+    cover_slot(112, 48, true)
 }
 
 pub fn now_cover() -> CoverSlot {
@@ -231,7 +235,7 @@ pub struct ArtBoard {
     inflight: RefCell<HashSet<(String, u32)>>,
     waiters: RefCell<HashMap<(String, u32), Vec<Waiter>>>,
     failed: RefCell<HashSet<(String, u32)>>,
-    jobs: Sender<Job>,
+    jobs: Arc<JobQueue>,
     rx: RefCell<Receiver<ArtMsg>>,
 }
 
@@ -239,7 +243,8 @@ impl ArtBoard {
     /// `poke` runs on the worker after a cover is ready or has failed, so the
     /// main loop can apply it without a timer.
     pub fn with_poke(poke: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let job_tx = Arc::new(JobQueue::default());
+        let job_rx = job_tx.clone();
         let (msg_tx, msg_rx) = mpsc::channel::<ArtMsg>();
         let _ = std::thread::Builder::new()
             .name("lytt-art".into())
@@ -309,17 +314,11 @@ impl ArtBoard {
                 placeholder: placeholder.downgrade(),
             });
         clear_cover(picture, placeholder);
-        if self.inflight.borrow_mut().insert(key.clone())
-            && self
-                .jobs
-                .send(Job {
-                    url: url.to_string(),
-                    edge,
-                })
-                .is_err()
-        {
-            self.inflight.borrow_mut().remove(&key);
-            self.failed.borrow_mut().insert(key);
+        if self.inflight.borrow_mut().insert(key.clone()) {
+            self.jobs.push(Job {
+                url: url.to_string(),
+                edge,
+            });
         }
         None
     }
@@ -393,8 +392,39 @@ fn clear_cover(picture: &gtk::Picture, placeholder: &gtk::Image) {
     placeholder.set_visible(true);
 }
 
-fn art_worker(jobs: Receiver<Job>, out: Sender<ArtMsg>, poke: Arc<dyn Fn() + Send + Sync>) {
-    while let Ok(job) = jobs.recv() {
+/// Pending covers. A large cover (details or now playing) goes ahead of the
+/// list thumbnails, which can be dozens deep after a long list fills.
+#[derive(Default)]
+struct JobQueue {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+impl JobQueue {
+    fn push(&self, job: Job) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if job.edge > art::THUMB_PX {
+            jobs.push_front(job);
+        } else {
+            jobs.push_back(job);
+        }
+        self.ready.notify_one();
+    }
+
+    fn pop(&self) -> Job {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn art_worker(jobs: Arc<JobQueue>, out: Sender<ArtMsg>, poke: Arc<dyn Fn() + Send + Sync>) {
+    loop {
+        let job = jobs.pop();
         let msg = match art::ensure_cached(&job.url, job.edge) {
             Ok(path) => ArtMsg::Ready {
                 url: job.url,
