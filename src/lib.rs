@@ -2,6 +2,7 @@
 //! Podcast GTK library: library database, feeds, queue and playback rules.
 //! The GTK shell lives behind the `ui` feature.
 
+pub mod art;
 pub mod chapters;
 pub mod feed;
 pub mod itunes;

@@ -19,16 +19,26 @@ fn agent() -> ureq::Agent {
 }
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
-    let response = agent()
+    let bytes = fetch_bytes(url, MAX_FEED_BYTES, Duration::from_secs(30))?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+/// Read at most `max_bytes`. One extra byte is pulled so a response that is
+/// over the cap can be told apart from one that is exactly the cap.
+pub fn fetch_bytes(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>, String> {
+    let response = ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .build()
         .get(url)
         .set("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| e.to_string())?;
-    let mut reader = response.into_reader().take(MAX_FEED_BYTES);
-    let mut body = String::new();
-    reader
-        .read_to_string(&mut body)
-        .map_err(|e| e.to_string())?;
+    let mut reader = response.into_reader().take(max_bytes.saturating_add(1));
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
+    if body.len() as u64 > max_bytes {
+        return Err(format!("response is larger than {max_bytes} bytes"));
+    }
     Ok(body)
 }
 
