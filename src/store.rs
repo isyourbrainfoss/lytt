@@ -616,6 +616,15 @@ impl Store {
         self.set_setting("blur_background", if enabled { "1" } else { "0" })
     }
 
+    /// "Save episodes while streaming". Off unless the preference is `1`.
+    pub fn keep_streams_enabled(&self) -> bool {
+        matches!(self.setting("keep_streams"), Ok(Some(value)) if value == "1")
+    }
+
+    pub fn set_keep_streams_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_setting("keep_streams", if enabled { "1" } else { "0" })
+    }
+
     pub fn skip_back_ms(&self) -> i64 {
         self.setting("skip_back_ms")
             .ok()

@@ -276,3 +276,17 @@ fn opml_import_exports_the_same_feeds() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn keep_streams_is_off_by_default_and_persists() {
+    let dir = scratch("keep-streams");
+    {
+        let store = Store::open(&dir).unwrap();
+        assert!(!store.keep_streams_enabled());
+        store.set_keep_streams_enabled(true).unwrap();
+    }
+    let store = Store::open(&dir).unwrap();
+    assert!(store.keep_streams_enabled());
+    store.set_keep_streams_enabled(false).unwrap();
+    assert!(!store.keep_streams_enabled());
+}

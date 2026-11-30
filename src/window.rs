@@ -64,6 +64,8 @@ enum Work {
     Toast(String),
     Search(Vec<ItunesHit>),
     Chapters(i64),
+    /// A download thread for this episode finished (either way).
+    DownloadDone(i64),
 }
 
 struct PlayState {
@@ -139,6 +141,8 @@ pub struct Window {
     inhibit: Inhibit,
     capture: Cell<bool>,
     hidden_paused_since: Cell<Option<Instant>>,
+    /// Episodes with a download thread running, so each is fetched once.
+    downloading: RefCell<std::collections::HashSet<i64>>,
     me: RefCell<Weak<Window>>,
 }
 
@@ -357,6 +361,7 @@ impl Window {
             inhibit: Inhibit::new(app),
             capture: Cell::new(capture),
             hidden_paused_since: Cell::new(None),
+            downloading: RefCell::new(std::collections::HashSet::new()),
             me: RefCell::new(Weak::new()),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
@@ -371,6 +376,8 @@ impl Window {
         } else {
             this.show_saved_episode(true);
             this.install_signals();
+            // A download killed half-way leaves only a .part file; drop it.
+            net::remove_partials(&podcast_gtk::paths::downloads_dir());
         }
         this.win.present();
         let tick = this.clone();
@@ -757,6 +764,7 @@ impl Window {
         }
         if autoplay && !skip_stream && self.player.has_media() {
             self.player.play();
+            self.maybe_keep_stream();
         }
         self.sync_inhibit();
         self.refresh_chrome();
@@ -813,6 +821,7 @@ impl Window {
                 self.seek_to(0);
             }
             self.player.play();
+            self.maybe_keep_stream();
             if let Some(episode) = self.play.borrow().episode.clone() {
                 let from_queue = self.play.borrow().from_queue;
                 let speed = self.play.borrow().speed;
@@ -1030,43 +1039,60 @@ impl Window {
     }
 
     fn download(&self, id: i64) {
+        self.start_download(id, false);
+    }
+
+    /// Download an episode once. `quiet` is the "Save episodes while
+    /// streaming" path: no toasts except on success.
+    fn start_download(&self, id: i64, quiet: bool) {
         let Ok(Some(episode)) = self.store.episode(id) else {
             return;
         };
         if episode.audio_url.is_empty() {
-            self.toast("This episode has no audio link");
+            if !quiet {
+                self.toast("This episode has no audio link");
+            }
             return;
         }
-        self.toast("Downloading…");
+        if has_local_file(&episode) {
+            return;
+        }
+        if !self.downloading.borrow_mut().insert(id) {
+            if !quiet {
+                self.toast("Already downloading");
+            }
+            return;
+        }
+        if !quiet {
+            self.toast("Downloading…");
+        }
         let store = self.store.clone();
         let tx = self.work_tx.clone();
         std::thread::spawn(move || {
-            let dir = podcast_gtk::paths::downloads_dir();
-            if let Err(err) = std::fs::create_dir_all(&dir) {
-                let _ = tx.send(Work::Toast(err.to_string()));
-                return;
-            }
-            let dest = dir.join(net::download_filename(episode.id, &episode.audio_url));
-            match net::download_to(&episode.audio_url, &dest) {
-                Ok(()) => {
-                    let path = dest.to_string_lossy().to_string();
-                    if let Err(err) = store.set_local_path(episode.id, Some(&path)) {
-                        let _ = tx.send(Work::Toast(err));
-                        return;
-                    }
-                    let chapters = chapters::chapters_in_file(&dest);
-                    if !chapters.is_empty() {
-                        let _ = store.replace_chapters(episode.id, &chapters);
-                        let _ = tx.send(Work::Chapters(episode.id));
-                    }
-                    let _ = tx.send(Work::Toast(format!("Downloaded {}", episode.title)));
-                    let _ = tx.send(Work::Reload);
-                }
-                Err(err) => {
-                    let _ = tx.send(Work::Toast(err));
-                }
-            }
+            run_download(&store, &tx, &episode, quiet);
+            let _ = tx.send(Work::DownloadDone(episode.id));
         });
+    }
+
+    /// With "Save episodes while streaming" on, keep a remote stream that is
+    /// starting to play. Runs once per episode and never for local files.
+    fn maybe_keep_stream(&self) {
+        if self.capture.get() {
+            return;
+        }
+        let Some(episode) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let uri = model::media_uri(&episode);
+        let in_flight = self.downloading.borrow().contains(&episode.id);
+        if net::should_keep_stream(
+            self.store.keep_streams_enabled(),
+            &uri,
+            has_local_file(&episode),
+            in_flight,
+        ) {
+            self.start_download(episode.id, true);
+        }
     }
 
     fn remove_download(&self, id: i64) {
@@ -1370,6 +1396,23 @@ impl Window {
         });
         look.add(&blur);
         page.add(&look);
+        let offline = adw::PreferencesGroup::new();
+        offline.set_title("Downloads");
+        let keep = adw::SwitchRow::new();
+        keep.set_title("Save episodes while streaming");
+        keep.set_subtitle(
+            "Also save a streamed episode to Downloads, so it plays offline next time",
+        );
+        keep.set_active(self.store.keep_streams_enabled());
+        let this = self.rc();
+        keep.connect_active_notify(move |row| {
+            let _ = this.store.set_keep_streams_enabled(row.is_active());
+            if row.is_active() && this.player.is_playing() {
+                this.maybe_keep_stream();
+            }
+        });
+        offline.add(&keep);
+        page.add(&offline);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&page));
@@ -1692,6 +1735,9 @@ impl Window {
                 Work::Reload => reload = true,
                 Work::Toast(text) => self.toast(&text),
                 Work::Search(hits) => self.show_hits(hits),
+                Work::DownloadDone(id) => {
+                    self.downloading.borrow_mut().remove(&id);
+                }
                 Work::Chapters(id) => {
                     let current = self.play.borrow().episode.as_ref().map(|e| e.id);
                     if current == Some(id) {
@@ -2113,6 +2159,58 @@ struct Bar {
     scale: gtk::Scale,
     cover: gtk::Picture,
     fallback: gtk::Image,
+}
+
+/// A downloaded file that is really on disk.
+fn has_local_file(episode: &Episode) -> bool {
+    episode
+        .local_path
+        .as_deref()
+        .is_some_and(|path| std::path::Path::new(path).is_file())
+}
+
+/// Worker-thread body of a download. The episode is only marked downloaded
+/// after `net::download_to` has renamed a complete file into place.
+fn run_download(store: &Store, tx: &Sender<Work>, episode: &Episode, quiet: bool) {
+    let dir = podcast_gtk::paths::downloads_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        if !quiet {
+            let _ = tx.send(Work::Toast(err.to_string()));
+        }
+        return;
+    }
+    let dest = dir.join(net::download_filename(episode.id, &episode.audio_url));
+    match net::download_to(&episode.audio_url, &dest) {
+        Ok(()) => {
+            let path = dest.to_string_lossy().to_string();
+            if let Err(err) = store.set_local_path(episode.id, Some(&path)) {
+                let _ = std::fs::remove_file(&dest);
+                if !quiet {
+                    let _ = tx.send(Work::Toast(err));
+                }
+                return;
+            }
+            let chapters = chapters::chapters_in_file(&dest);
+            if !chapters.is_empty() {
+                let _ = store.replace_chapters(episode.id, &chapters);
+                let _ = tx.send(Work::Chapters(episode.id));
+            }
+            let text = if quiet {
+                format!("Saved {} for offline listening", episode.title)
+            } else {
+                format!("Downloaded {}", episode.title)
+            };
+            let _ = tx.send(Work::Toast(text));
+            let _ = tx.send(Work::Reload);
+        }
+        Err(err) => {
+            if quiet {
+                eprintln!("podcast-gtk: keep stream {}: {err}", episode.id);
+            } else {
+                let _ = tx.send(Work::Toast(err));
+            }
+        }
+    }
 }
 
 fn player_bar() -> Bar {
