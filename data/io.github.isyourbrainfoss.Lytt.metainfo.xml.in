@@ -55,6 +55,21 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.1" date="2026-11-30">
+      <description>
+        <p>Bug fixes:</p>
+        <ul>
+          <li>A show page now lists its episodes, and fills in by itself when a new subscription finishes fetching.</li>
+          <li>Playing an episode works inside Flatpak: audio goes through PulseAudio instead of failing to connect to PipeWire.</li>
+          <li>Failed subscriptions and playback errors are shown with the reason, and a show can be refreshed from its page.</li>
+          <li>The play button no longer shows pause when playback has failed or never started.</li>
+          <li>Lytt no longer closes when you press play some minutes after pausing, or after a playback error, or when the sleep timer ends.</li>
+          <li>Cover art loads inside Flatpak.</li>
+          <li>Enter in the feed address field subscribes, and show notes show letters like å and « » instead of HTML codes.</li>
+          <li>Large feeds are fetched faster and are no longer cut off by a fixed time limit.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-30">
       <description>
         <p>First release.</p>

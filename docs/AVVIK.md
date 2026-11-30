@@ -533,3 +533,49 @@ None; widen the window to get inline buttons.
 ### Rollback
 
 Revert `fix(ui): put row actions in a menu at phone width`.
+
+## 0.1.1: empty show page and silent playback failure
+
+### Why
+
+On the phone a fresh subscription to Wolfgang Wee Uncut said "This show
+has no episodes yet" although all 922 episodes were stored and listed
+under New. The show page filled its list before the list sat inside its
+`GtkStack`, so it always showed the empty state, and it never refreshed.
+Playing anything failed with "Failed to connect": `pipewiresink` exists in
+the GNOME runtime, so it was picked first, but the Flatpak only has the
+PulseAudio socket.
+
+### What changed
+
+- The show page is built, then filled, and refilled when its refresh ends.
+  It shows "Fetching episodes…", or the failure reason with Try Again, and
+  has its own refresh button. It builds 200 rows at a time.
+- Subscribing closes the dialog and opens the show page.
+- Refresh failures are toasts with the reason and a Retry button.
+- Feeds use connect/read timeouts, not a 30 s total deadline. Remote
+  chapter files are fetched at play time, not for every episode during a
+  refresh.
+- The audio sink is the first of `pulsesink`, `pipewiresink`,
+  `autoaudiosink` that reaches READY. GStreamer errors are shown with the
+  element and reason. After an error, or when a play has not reached
+  PLAYING in 20 s without buffering, the pipeline is dropped and the play
+  button, MPRIS and the inhibitor are reset.
+- Cover art is decoded in-process with the `image` crate. gdk-pixbuf in
+  the GNOME 51 runtime uses glycin loader processes, which exited early in
+  the Flatpak. gdk-pixbuf stays as a fallback for other formats.
+- Play after the pipeline was released (5 minutes on pause, or after an
+  error) aborted with a RefCell double borrow; so did the sleep timer.
+  The values are now copied out before the mutable borrow.
+- The show page's Unsubscribe is an icon button, so the page fits 360 px.
+- Enter in the RSS URL field subscribes. Show notes decode named and
+  numeric HTML entities; tooltips are a 280-character preview.
+
+### Files
+
+- `src/window.rs`, `src/net.rs`, `src/player.rs`, `src/model.rs`, `src/art.rs`
+- `tests/fixtures/omny-wolfgang-wee.xml`
+
+### Rollback
+
+Revert `fix(subscribe): …` and `fix(playback): …`.
