@@ -1958,8 +1958,8 @@ impl Window {
         let header = adw::HeaderBar::new();
         let refresh = icon_button("view-refresh-symbolic", "Refresh this show");
         header.pack_start(&refresh);
-        let remove = gtk::Button::with_label("Unsubscribe");
-        remove.add_css_class("destructive-action");
+        // Icon only: a text button pushed the page past 360 px on phones.
+        let remove = icon_button("user-trash-symbolic", "Unsubscribe");
         header.pack_end(&remove);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
