@@ -1352,9 +1352,20 @@ impl Window {
             self.sync_inhibit();
             self.refresh_chrome();
             self.publish_mpris(false);
-        } else if let Some(episode) = self.play.borrow().episode.clone() {
-            let from_queue = self.play.borrow().from_queue;
-            self.load_episode(episode, from_queue, true);
+        } else {
+            // Copy out first: the `if let` scrutinee's borrow would live
+            // through the body, and load_episode borrows `play` mutably.
+            // This path runs whenever the pipeline was released (5 minutes
+            // on pause, or after a playback error) and used to panic.
+            let saved = {
+                let play = self.play.borrow();
+                play.episode
+                    .clone()
+                    .map(|episode| (episode, play.from_queue))
+            };
+            if let Some((episode, from_queue)) = saved {
+                self.load_episode(episode, from_queue, true);
+            }
         }
     }
 
@@ -1579,7 +1590,9 @@ impl Window {
                 self.flush_position();
             }
             let mut slept = false;
-            if let Some(until) = self.play.borrow().sleep_until {
+            // Copy out: the borrow must end before the body mutates `play`.
+            let sleep_until = self.play.borrow().sleep_until;
+            if let Some(until) = sleep_until {
                 if Instant::now() >= until {
                     self.play.borrow_mut().sleep_until = None;
                     self.set_np_sleep("Sleep");
