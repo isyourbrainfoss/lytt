@@ -49,13 +49,13 @@ The owner asked to put cover images in both places (the lists and Now playing), 
 | `src/art.rs` | `812e6dd9b485dda878b98cb41c7ee1c9a996c4899cd69b08568f2d0b89008039` |
 | `src/covers.rs` | `c36066abda241b353a53ccaf34c6260cdb19b034d694fb95c46eea41c6e59f0e` |
 | `src/style.css` | `cf27b64def3113fb34cfe4ff4d6f73dc11f5dbf42daf000fdb6041097fd7c6e5` |
-| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
-| `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
-| `src/net.rs` | `2545872437be128b272fa3a4317fc6019d4b42b3b8cf1e57b9b38dbe1d2729fa` |
+| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
+| `src/store.rs` | `0dd71903a0bb593f31bf52e6a6b9460f08bc1cb65c9a906dc6583447e91caa2f` |
+| `src/net.rs` | `1854b8f58dfb0c789db6395510e554ea2722b4c4553ceb05d99fb99566ec2797` |
 | `data/demo/news.png` | `cc996687a57540703c4faf709b3205ba3f2015b54aa613657990ba9ed1954cf4` |
 | `data/demo/harbour.png` | `3aaec435d53ed913ba3596e2c29f088d9b2f8aa39f790c2a81cf8c1decd3cad0` |
 | `data/demo/home.png` | `8f74e6801732507a9064a2cf2cc986953b668473141ae60f0d2d10b55a13a800` |
-| `README.md` | `d2a8f0b0c56708afb871cccc6c2ac5f956ab2fa41b671d61c958355343c5e296` |
+| `README.md` | `dad054686ff3679487aa1d0569b3881215d26b18ea86ad4f1c1179a09dd7b263` |
 
 ### Off switch
 
@@ -89,7 +89,7 @@ GNOME Podcasts requires GTK 4.15.3 and libadwaita 1.8, which is outside the GNOM
 | File | sha256 |
 |---|---|
 | `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `README.md` | `d2a8f0b0c56708afb871cccc6c2ac5f956ab2fa41b671d61c958355343c5e296` |
+| `README.md` | `dad054686ff3679487aa1d0569b3881215d26b18ea86ad4f1c1179a09dd7b263` |
 | `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `f7fc35b2daf688c609fbded6406d94c152425d9d2fe14e1ad929b30747b445dc` |
 
 ### Off switch
@@ -131,8 +131,8 @@ A kill between flushes must not drop the last committed position. WAL plus a ful
 | File | sha256 |
 |---|---|
 | `src/playback.rs` | `a5190d6588d905aa1528da820feab57fd1eaf3b21db5e7cf504222bbc0b837e5` |
-| `src/store.rs` | `a7f56152d1576393acad78702e639bfc19a51de7de4dbe938a7126341212b113` |
-| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
+| `src/store.rs` | `0dd71903a0bb593f31bf52e6a6b9460f08bc1cb65c9a906dc6583447e91caa2f` |
+| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
 
 ### Off switch
 
@@ -174,7 +174,7 @@ On Phosh, the device can suspend after the screen locks, which stops audio in an
 |---|---|
 | `src/inhibit.rs` | `8d7d474d99723847ccde54e8f5f88da08699bf50494d714de696f6d62b44aa5c` |
 | `src/mpris.rs` | `a29ed152ab44978ddc751dcd8f99ae33fd3b744ea1bb35b6bbdb695bb81f37b1` |
-| `src/window.rs` | `9e33b1f6a335554016301af6ccdd867bd5c27b9f06070871d98666cd08981a8c` |
+| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 
 ### Off switch
@@ -317,3 +317,53 @@ None. Change the skip lengths in Preferences.
 ### Rollback
 
 Revert this commit; Next/Previous then move through the queue again.
+
+## 2026-11-30 — Save episodes while streaming, and atomic downloads
+
+### What
+
+A Preferences switch, Downloads → "Save episodes while streaming" (setting `keep_streams`, off by default). When it is on and a remote (`http`/`https`) stream starts playing, the app starts one background download of the same URL into `downloads/` (`net::should_keep_stream`, `Window::maybe_keep_stream`). Playback keeps using the stream; the next time the episode is played, `model::media_uri` picks the local file. Each episode is downloaded at most once at a time (an in-flight set), and episodes that already have a local file are skipped.
+
+All downloads (manual or kept streams) now go through `net::download_to`, which writes `<id>.<ext>.part`, checks the byte count against `Content-Length` when the server sent one, fsyncs, and renames to `<id>.<ext>`. On any error the `.part` file is deleted. The episode's `local_path` is set only after the rename. `.part` files left by a killed process are removed at startup (`net::remove_partials`). Downloads use a 20 s connect and 60 s per-read timeout instead of the old 30 s total timeout, which would have cut off any real episode.
+
+### Why
+
+The owner wants streamed episodes to end up in Downloads without a separate step and without a button on every row. A parallel HTTP download was chosen over playbin's download buffering (`GST_PLAY_FLAG_DOWNLOAD`) because playbin's buffer file is a temporary ring that is not guaranteed to hold the whole file after seeks, is deleted on stop, and is hard to verify as complete. The cost is that the audio is fetched twice once (stream + background download); later plays are local only.
+
+### Files
+
+- `src/net.rs`
+- `src/store.rs`
+- `src/window.rs`
+- `tests/library.rs`
+
+### Off switch
+
+Turn the Preferences switch off (the default).
+
+### Rollback
+
+Revert the commits `fix(net): write downloads atomically…` and `feat(downloads): optionally save episodes while streaming`.
+
+## 2026-11-30 — Row actions in a menu at phone width
+
+### What
+
+When the split view is collapsed (under 600 px), episode rows keep the Play button and put the other actions (queue: move earlier, move later, remove; library: add to queue, play next, download) in a "More" popover (`view-more-symbolic`). Rows are rebuilt when the window crosses the breakpoint. Wider windows keep the inline icon buttons.
+
+### Why
+
+At 360 px the three or four icon buttons cut titles down to a few letters.
+
+### Files
+
+- `src/window.rs`
+- `screenshots/phone-360x720-*.png`
+
+### Off switch
+
+None; widen the window to get inline buttons.
+
+### Rollback
+
+Revert `fix(ui): put row actions in a menu at phone width`.
