@@ -233,6 +233,15 @@ impl Memory {
     }
 }
 
+const ART_WORKERS: usize = 2;
+
+/// Where a new job goes: right after the large covers already queued. So
+/// large covers keep their arrival order ahead of every thumbnail, and a
+/// thumbnail goes before older thumbnails.
+fn queue_slot(queued: impl Iterator<Item = u32>) -> usize {
+    queued.take_while(|queued| *queued > art::THUMB_PX).count()
+}
+
 pub struct ArtBoard {
     memory: RefCell<Memory>,
     inflight: RefCell<HashSet<(String, u32)>>,
@@ -249,9 +258,17 @@ impl ArtBoard {
         let job_tx = Arc::new(JobQueue::default());
         let job_rx = job_tx.clone();
         let (msg_tx, msg_rx) = mpsc::channel::<ArtMsg>();
-        let _ = std::thread::Builder::new()
-            .name("lytt-art".into())
-            .spawn(move || art_worker(job_rx, msg_tx, poke));
+        // Two workers: most of the time goes to the network, and one slow
+        // host should not hold up every other cover.
+        for n in 0..ART_WORKERS {
+            let jobs = job_rx.clone();
+            let out = msg_tx.clone();
+            let poke = poke.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("lytt-art-{n}"))
+                .spawn(move || art_worker(jobs, out, poke));
+        }
+        drop(msg_tx);
         Self {
             memory: RefCell::new(Memory::new()),
             inflight: RefCell::new(HashSet::new()),
@@ -280,6 +297,7 @@ impl ArtBoard {
         edge: u32,
     ) -> Option<Texture> {
         let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) else {
+            self.forget_previous(picture, "");
             picture.set_widget_name("");
             clear_cover(picture, placeholder);
             return None;
@@ -292,6 +310,7 @@ impl ArtBoard {
                 .paintable()
                 .and_then(|paintable| paintable.downcast::<Texture>().ok());
         }
+        self.forget_previous(picture, &expected);
         picture.set_widget_name(&expected);
         if let Some(texture) = self.memory.borrow_mut().touch(url, edge) {
             apply_cover(picture, placeholder, &texture);
@@ -332,6 +351,41 @@ impl ArtBoard {
             });
         }
         None
+    }
+
+    /// A recycled row that moves on to another cover no longer waits for the
+    /// old one. When nobody else waits for it and its job has not started,
+    /// the job is dropped, so a fast scroll through a long show does not
+    /// leave a backlog of covers for rows that are gone.
+    fn forget_previous(&self, picture: &gtk::Picture, next: &str) {
+        let name = picture.widget_name();
+        if name.is_empty() || name.as_str() == next {
+            return;
+        }
+        let Some((edge, url)) = name.split_once(':') else {
+            return;
+        };
+        let Ok(edge) = edge.parse::<u32>() else {
+            return;
+        };
+        let key = (url.to_string(), edge);
+        let mut waiters = self.waiters.borrow_mut();
+        let Some(list) = waiters.get_mut(&key) else {
+            return;
+        };
+        list.retain(|waiter| {
+            waiter
+                .picture
+                .upgrade()
+                .is_some_and(|other| &other != picture)
+        });
+        if !list.is_empty() {
+            return;
+        }
+        waiters.remove(&key);
+        if self.jobs.cancel(&key.0, key.1) {
+            self.inflight.borrow_mut().remove(&key);
+        }
     }
 
     pub fn poll(&self) -> Vec<LoadedArt> {
@@ -404,7 +458,8 @@ fn clear_cover(picture: &gtk::Picture, placeholder: &gtk::Image) {
 }
 
 /// Pending covers. A large cover (details or now playing) goes ahead of the
-/// list thumbnails, which can be dozens deep after a long list fills.
+/// list thumbnails. Among thumbnails the newest request goes first, so the
+/// rows on screen after a scroll load before the ones scrolled past.
 #[derive(Default)]
 struct JobQueue {
     jobs: Mutex<VecDeque<Job>>,
@@ -414,12 +469,17 @@ struct JobQueue {
 impl JobQueue {
     fn push(&self, job: Job) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if job.edge > art::THUMB_PX {
-            jobs.push_front(job);
-        } else {
-            jobs.push_back(job);
-        }
+        let at = queue_slot(jobs.iter().map(|queued| queued.edge));
+        jobs.insert(at, job);
         self.ready.notify_one();
+    }
+
+    /// Drop a job that has not started yet. Returns whether it was queued.
+    fn cancel(&self, url: &str, edge: u32) -> bool {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let before = jobs.len();
+        jobs.retain(|job| !(job.edge == edge && job.url == url));
+        jobs.len() != before
     }
 
     fn pop(&self) -> Job {
@@ -454,5 +514,20 @@ fn art_worker(jobs: Arc<JobQueue>, out: Sender<ArtMsg>, poke: Arc<dyn Fn() + Sen
             break;
         }
         poke();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queue_slot;
+    use lytt::art::THUMB_PX;
+
+    #[test]
+    fn new_jobs_go_after_large_covers() {
+        let big = THUMB_PX * 4;
+        assert_eq!(queue_slot([].into_iter()), 0);
+        assert_eq!(queue_slot([THUMB_PX, THUMB_PX].into_iter()), 0);
+        assert_eq!(queue_slot([big, THUMB_PX, big].into_iter()), 1);
+        assert_eq!(queue_slot([big, big, THUMB_PX].into_iter()), 2);
     }
 }
