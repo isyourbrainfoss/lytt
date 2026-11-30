@@ -73,7 +73,8 @@ pub fn cache_override_set() -> bool {
         .is_some_and(|dir| !dir.trim().is_empty())
 }
 
-/// `$XDG_CACHE_HOME/podcast-gtk/art`, then `~/.cache/podcast-gtk/art`.
+/// Pre-rename art cache: `$XDG_CACHE_HOME/podcast-gtk/art`, then
+/// `~/.cache/podcast-gtk/art`. Only read by the one-time move to Lytt.
 pub fn legacy_cache_dir() -> PathBuf {
     let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);

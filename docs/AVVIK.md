@@ -24,7 +24,7 @@ Suspend inhibit is held only while sound is moving (`should_inhibit`: playing an
 
 On the Fairphone 5 a timer that fires twice a second, and a paused audio device, both keep the phone awake. Idle should sleep. A paused episode should still resume at the saved position, including after the audio device has been released.
 
-Database timings are the ones in the startup entry: steady-state open 359 µs, Continue 62 µs, a page of 200 new episodes 297 µs. This desk has no Xvfb and no power meter, so the first frame and the phone’s battery were not measured here. The WAV playback test passes with the buffer properties set, which checks that those GStreamer types are accepted. With audio paused and no worker message, no timeout is armed.
+Database timings are the ones in the startup entry: steady-state open 359 µs, Continue 62 µs, a page of 200 new episodes 297 µs. First-frame numbers are in the startup entry. There is no power meter, and the phone’s battery was not measured. The WAV playback test passes with the buffer properties set, which checks that those GStreamer types are accepted. With audio paused and no worker message, no timeout is armed.
 
 ### Files
 
@@ -68,7 +68,19 @@ The release profile is `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `str
 
 On a 6000-episode library the cost was building every row and starting GStreamer before the window painted. The database open itself was already under a millisecond.
 
-Measured on this desk with `cargo run --release --no-default-features --example querytime` (the example was deleted after the run). The library was 20 shows × 300 episodes. Before the indexes, release with `strip` and `debug = 0` and no LTO: open under 1 ms, `new_list` 20–21 ms (5969 rows), `continue_list` 1–2 ms (31), `queue` 1 ms (10), `shows` under 1 ms (20). After the indexes, fat LTO, second open (indexes already present): open 359 µs, full `new_list` 12201 µs (5969 rows), `new_list_limited(200)` 297 µs (more rows remain), `continue_list` 62 µs (31), `queue` 32 µs (10), `shows` 24 µs (20). The first open that created the indexes took 10565 µs. Startup fills Continue only, so that path is the 62 µs query plus a handful of rows. The first frame was not measured here: this desk has no Xvfb. `LYTT_STARTUP_TRACE` and `LYTT_EXIT_AFTER_FIRST_FRAME` are the hooks for that measurement under `GDK_BACKEND=x11` and `GSK_RENDERER=cairo`.
+Measured on this desk with `cargo run --release --no-default-features --example querytime` (the example was deleted after the run). The library was 20 shows × 300 episodes. Before the indexes, release with `strip` and `debug = 0` and no LTO: open under 1 ms, `new_list` 20–21 ms (5969 rows), `continue_list` 1–2 ms (31), `queue` 1 ms (10), `shows` under 1 ms (20). After the indexes, fat LTO, second open (indexes already present): open 359 µs, full `new_list` 12201 µs (5969 rows), `new_list_limited(200)` 297 µs (more rows remain), `continue_list` 62 µs (31), `queue` 32 µs (10), `shows` 24 µs (20). The first open that created the indexes took 10565 µs. Startup fills Continue only, so that path is the 62 µs query plus a handful of rows. First frame (process start to the first `after-paint`) was measured on the agent box (Debian 13, GTK 4.18, libadwaita 1.7) under Xvfb with `GDK_BACKEND=x11`, `GSK_RENDERER=cairo`, `GTK_A11Y=none`, release builds, a fresh copy of the library per run, six runs each, pinned with `taskset` to simulate a phone with few cores. Before is c1fdd70 with a throwaway timer at the same two points; after is this tree with `LYTT_STARTUP_TRACE=1 LYTT_EXIT_AFTER_FIRST_FRAME=1`. Medians:
+
+| Library | Cores | Before (c1fdd70) | After |
+| --- | --- | --- | --- |
+| 6000 episodes, warm cache | 1 | 7490 ms | 246 ms |
+| 6000 episodes, cold cache (`drop_caches`) | 1 | 7740 ms | 362 ms |
+| 6000 episodes, warm cache | 2 | 7650 ms | 232 ms |
+| 6000 episodes, warm cache | 8 | 7610 ms | 217 ms |
+| 500 episodes, warm cache | 1 | 788 ms | 298 ms |
+| 500 episodes, warm cache | 2 | 775 ms | 228 ms |
+| empty library | all | 155–190 ms | 140–160 ms |
+
+With one core and 6000 episodes the trace reads `db 19`, `window 186`, `first-frame 295`, `deferred 415` (GStreamer, MPRIS and the saved episode ready). These are box numbers, not Fairphone 5 numbers; the phone was not used.
 
 ### Files
 
@@ -88,7 +100,7 @@ Measured on this desk with `cargo run --release --no-default-features --example 
 | `Cargo.lock` | `fc0a633e1503d88ad306b71db8e8e3f3d221b255e70808892d47924436cdb720` |
 | `src/startup.rs` | `029d25fdc0b712ec144eaec4b47ad5f154b5fbfcda6b13c0af15e309e06a46f4` |
 | `src/main.rs` | `eef3f89ae82fc8b45e0bd6bf37cac9431c3235747c9638d3ec8fec2fa5e69dda` |
-| `src/window.rs` | `cd8fc68bc07b6904757a46421a9e7f47ae8f58f9e75fe1238712fba36c213969` |
+| `src/window.rs` | `24e0b8da3704b3e345145b112fbaf3c45639fb3380d32d18397396367330ea87` |
 | `src/store.rs` | `9798bf820a84f85ec4701a1f4600c7dbc15751599109c4c5c39f262e5754da11` |
 | `examples/benchseed.rs` | `e593a59bf69ee58410d9696665ec67af6d067cfda2fab4e43ddabaf3faa89fc1` |
 
@@ -137,13 +149,13 @@ The owner asked for a better name before installing on the phone, and for an exi
 
 | File | sha256 |
 |---|---|
-| `Cargo.toml` | `e9259f54bcd2c52f46538a9d1b278718cbcb85ae9b7f5c9e9e04d6439f52eef9` |
+| `Cargo.toml` | `16b4ec85ceca0b54d48ad3a82c5f9b4b76ed01fd18145ddb2d1813b3549dac58` |
 | `meson.build` | `9d5e0060a754bd6ecda268ff578a7a50c614661cdc3fc88819e9a237862b65ec` |
 | `src/paths.rs` | `cc316b01773615b3f8e0d9d23196ac700de9a302c5c7d7dcb1b0841e5716b6a9` |
-| `src/store.rs` | `5507ead4eeb79938dcf0527408ddc048896a63c2332153576570a78fb75a5a32` |
-| `src/art.rs` | `3f45b43d8509d44f65650c0479b1c2ff7e7c363139c8b2c160aada2f2c01339a` |
-| `src/main.rs` | `25219463dc71f867e3b5df4cf0402e3051cd91fea68a623efc99f010e38ba633` |
-| `src/mpris.rs` | `b04bba58bcde93ce1a8e8c5abae2994a0ea17b8fd39d4cfb9c997ee06bd07010` |
+| `src/store.rs` | `9798bf820a84f85ec4701a1f4600c7dbc15751599109c4c5c39f262e5754da11` |
+| `src/art.rs` | `d7a5e8d021703e3acff3f41b633a6d05c8fbc6b0f3af0915e987a85ddb36d4b0` |
+| `src/main.rs` | `eef3f89ae82fc8b45e0bd6bf37cac9431c3235747c9638d3ec8fec2fa5e69dda` |
+| `src/mpris.rs` | `f250dec3b021773bf722d0726e8c72a5416f58d64f114e1237904d272a1425d0` |
 | `data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in` | `d7f20fe956ca9a5c215164b81349fc0ff0b486ae9c99c412c68d0502204cc7a3` |
 | `data/io.github.isyourbrainfoss.Lytt.desktop.in` | `9b37c7d04e75c4fc94a65072cd74ce4066b2d371d404bef6db0619ac04a95eff` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json` | `8fc4171a7801e013666f4d72e3235dca9c30bcf5800df210aef2af79dfe41e7f` |
@@ -200,16 +212,16 @@ The owner asked to put cover images in both places (the lists and Now playing), 
 
 | File | sha256 |
 |---|---|
-| `src/art.rs` | `812e6dd9b485dda878b98cb41c7ee1c9a996c4899cd69b08568f2d0b89008039` |
-| `src/covers.rs` | `c36066abda241b353a53ccaf34c6260cdb19b034d694fb95c46eea41c6e59f0e` |
-| `src/style.css` | `cf27b64def3113fb34cfe4ff4d6f73dc11f5dbf42daf000fdb6041097fd7c6e5` |
-| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
-| `src/store.rs` | `0dd71903a0bb593f31bf52e6a6b9460f08bc1cb65c9a906dc6583447e91caa2f` |
-| `src/net.rs` | `1854b8f58dfb0c789db6395510e554ea2722b4c4553ceb05d99fb99566ec2797` |
+| `src/art.rs` | `d7a5e8d021703e3acff3f41b633a6d05c8fbc6b0f3af0915e987a85ddb36d4b0` |
+| `src/covers.rs` | `7614d01637216abe53e9e92345622b3b3076580f5e92522e36b31d6c831aace9` |
+| `src/style.css` | `2b4115961870392b9446ec9d7c835b4ab8a40dd7497ce695a6e8adb8e619bffb` |
+| `src/window.rs` | `24e0b8da3704b3e345145b112fbaf3c45639fb3380d32d18397396367330ea87` |
+| `src/store.rs` | `9798bf820a84f85ec4701a1f4600c7dbc15751599109c4c5c39f262e5754da11` |
+| `src/net.rs` | `ac7a777d34619c3018a02a6685f2096cd4407dfea16e04ba7bed7b91a1acb206` |
 | `data/demo/news.png` | `cc996687a57540703c4faf709b3205ba3f2015b54aa613657990ba9ed1954cf4` |
 | `data/demo/harbour.png` | `3aaec435d53ed913ba3596e2c29f088d9b2f8aa39f790c2a81cf8c1decd3cad0` |
 | `data/demo/home.png` | `8f74e6801732507a9064a2cf2cc986953b668473141ae60f0d2d10b55a13a800` |
-| `README.md` | `dad054686ff3679487aa1d0569b3881215d26b18ea86ad4f1c1179a09dd7b263` |
+| `README.md` | `08c712419935d991ebf25a6fa060f451935ab8ae6d9e6ca81e475e5cadc539c7` |
 
 ### Off switch
 
@@ -242,8 +254,8 @@ GNOME Podcasts requires GTK 4.15.3 and libadwaita 1.8, which is outside the GNOM
 
 | File | sha256 |
 |---|---|
-| `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `README.md` | `dad054686ff3679487aa1d0569b3881215d26b18ea86ad4f1c1179a09dd7b263` |
+| `Cargo.toml` | `16b4ec85ceca0b54d48ad3a82c5f9b4b76ed01fd18145ddb2d1813b3549dac58` |
+| `README.md` | `08c712419935d991ebf25a6fa060f451935ab8ae6d9e6ca81e475e5cadc539c7` |
 | `data/io.github.isyourbrainfoss.PodcastGtk.metainfo.xml.in` | `f7fc35b2daf688c609fbded6406d94c152425d9d2fe14e1ad929b30747b445dc` |
 
 ### Off switch
@@ -284,9 +296,9 @@ A kill between flushes must not drop the last committed position. WAL plus a ful
 
 | File | sha256 |
 |---|---|
-| `src/playback.rs` | `a5190d6588d905aa1528da820feab57fd1eaf3b21db5e7cf504222bbc0b837e5` |
-| `src/store.rs` | `0dd71903a0bb593f31bf52e6a6b9460f08bc1cb65c9a906dc6583447e91caa2f` |
-| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
+| `src/playback.rs` | `e3c280688fa3e607468e29320743ca73ad3889023c90d64c406935bb86655af4` |
+| `src/store.rs` | `9798bf820a84f85ec4701a1f4600c7dbc15751599109c4c5c39f262e5754da11` |
+| `src/window.rs` | `24e0b8da3704b3e345145b112fbaf3c45639fb3380d32d18397396367330ea87` |
 
 ### Off switch
 
@@ -327,8 +339,8 @@ On Phosh, the device can suspend after the screen locks, which stops audio in an
 | File | sha256 |
 |---|---|
 | `src/inhibit.rs` | `8d7d474d99723847ccde54e8f5f88da08699bf50494d714de696f6d62b44aa5c` |
-| `src/mpris.rs` | `a29ed152ab44978ddc751dcd8f99ae33fd3b744ea1bb35b6bbdb695bb81f37b1` |
-| `src/window.rs` | `8bcb7b1b39928ad419201939fce3dc2c56eab3369b292e49ab9a24fc31c2cfc4` |
+| `src/mpris.rs` | `f250dec3b021773bf722d0726e8c72a5416f58d64f114e1237904d272a1425d0` |
+| `src/window.rs` | `24e0b8da3704b3e345145b112fbaf3c45639fb3380d32d18397396367330ea87` |
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 
 ### Off switch
@@ -368,10 +380,10 @@ The player has to choose a sink: PipeWire on the phone, and a clocked fakesink i
 
 | File | sha256 |
 |---|---|
-| `src/player.rs` | `9231c4d9da94c86bb5a5c2ccf7b961df21e6e014821b55618a73676b17ccab39` |
-| `Cargo.toml` | `155bee30585c0e07f2c707c4f9c16a5433809343923a82f2bbc1255bea2f8d64` |
-| `Cargo.lock` | `47a991f166bf2909ff0d77368f8136c5c21a386cd1c1fce89dc23be26c519e47` |
-| `meson.build` | `fef94a55995f8482a02f934bbcaae6edcd016187783c133da41aa45f0a9a8f0e` |
+| `src/player.rs` | `2938f96e7edc54a848fa2f354498e0e3c769e16b8ec69c32041082ef8a999584` |
+| `Cargo.toml` | `16b4ec85ceca0b54d48ad3a82c5f9b4b76ed01fd18145ddb2d1813b3549dac58` |
+| `Cargo.lock` | `fc0a633e1503d88ad306b71db8e8e3f3d221b255e70808892d47924436cdb720` |
+| `meson.build` | `9d5e0060a754bd6ecda268ff578a7a50c614661cdc3fc88819e9a237862b65ec` |
 
 ### Off switch
 
@@ -412,8 +424,8 @@ The shared remote and the phone both expect this shape. Vendored sources let the
 |---|---|
 | `build-aux/flatpak/io.github.isyourbrainfoss.PodcastGtk.json` | `97c5cfb5a3fb9f916c1d10a3558d3ba3590a91fca1018c522e839768080e8ded` |
 | `build-aux/flatpak/cargo-sources.json` | `4d22211107fe272b508d2a6b54dfbda7cb03385aff6a1ce2441a394592d94571` |
-| `.github/workflows/ci.yml` | `031c804a67371d07ad7274be78de331297b86c603c56b295d143890845cd04fb` |
-| `meson.build` | `fef94a55995f8482a02f934bbcaae6edcd016187783c133da41aa45f0a9a8f0e` |
+| `.github/workflows/ci.yml` | `87b57ce07a0e9370d21b6c3849da484b39b965c2db9398b0009dff8e10d4b610` |
+| `meson.build` | `9d5e0060a754bd6ecda268ff578a7a50c614661cdc3fc88819e9a237862b65ec` |
 
 ### Off switch
 
