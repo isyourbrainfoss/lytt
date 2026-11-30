@@ -138,6 +138,7 @@ pub struct Window {
     hits: RefCell<Vec<ItunesHit>>,
     inhibit: Inhibit,
     capture: Cell<bool>,
+    hidden_paused_since: Cell<Option<Instant>>,
     me: RefCell<Weak<Window>>,
 }
 
@@ -355,6 +356,7 @@ impl Window {
             hits: RefCell::new(Vec::new()),
             inhibit: Inhibit::new(app),
             capture: Cell::new(capture),
+            hidden_paused_since: Cell::new(None),
             me: RefCell::new(Weak::new()),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
@@ -811,9 +813,8 @@ impl Window {
         self.sync_inhibit();
         self.refresh_chrome();
         self.publish_mpris(false);
-        if !self.win.is_visible() {
-            self.app.quit();
-        }
+        // Do not quit when hidden: the lock screen, the car or a headset may
+        // press play again. on_tick() exits after HIDDEN_PAUSED_EXIT instead.
     }
 
     fn user_stop(&self) {
@@ -861,6 +862,29 @@ impl Window {
         }
     }
 
+    /// Hidden and paused for HIDDEN_PAUSED_EXIT: save and exit. Hidden and
+    /// playing, or visible: keep running.
+    fn check_hidden_idle(&self) {
+        let hidden_paused = !self.win.is_visible() && !self.player.is_playing();
+        if !hidden_paused {
+            self.hidden_paused_since.set(None);
+            return;
+        }
+        let since = match self.hidden_paused_since.get() {
+            Some(since) => since,
+            None => {
+                let now = Instant::now();
+                self.hidden_paused_since.set(Some(now));
+                now
+            }
+        };
+        if playback::hidden_idle_exit(since.elapsed()) {
+            self.flush_position();
+            self.inhibit.set_playing(false);
+            self.app.quit();
+        }
+    }
+
     fn sync_inhibit(&self) {
         let playing = self.player.is_playing();
         self.inhibit.set_playing(playing);
@@ -873,6 +897,7 @@ impl Window {
         if self.capture.get() {
             return;
         }
+        self.check_hidden_idle();
         let events = self.player.poll();
         for event in events {
             match event {
@@ -945,9 +970,7 @@ impl Window {
         self.refresh_chrome();
         self.publish_mpris(false);
         self.reload_lists();
-        if !self.win.is_visible() {
-            self.app.quit();
-        }
+        // Stay alive while hidden; see user_pause().
     }
 
     fn queue_add(&self, id: i64, play_next: bool) {

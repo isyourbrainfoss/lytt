@@ -69,6 +69,15 @@ pub fn should_mark_played(position_ms: i64, duration_ms: Option<i64>) -> bool {
     at_fraction || at_tail
 }
 
+/// How long the app stays alive paused with its window hidden, so the lock
+/// screen, the car or a headset can still resume it.
+pub const HIDDEN_PAUSED_EXIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Whether a hidden, paused app has waited long enough to exit.
+pub fn hidden_idle_exit(paused_for: std::time::Duration) -> bool {
+    paused_for >= HIDDEN_PAUSED_EXIT
+}
+
 pub fn clamp_position(position_ms: i64, duration_ms: Option<i64>) -> i64 {
     let next = position_ms.max(0);
     match duration_ms {
@@ -227,5 +236,13 @@ mod tests {
         assert_eq!(clamp_speed(1.25), 1.25);
         assert_eq!(clamp_speed(4.0), 2.0);
         assert_eq!(clamp_speed(f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn hidden_paused_app_waits_thirty_minutes() {
+        use std::time::Duration;
+        assert!(!hidden_idle_exit(Duration::from_secs(0)));
+        assert!(!hidden_idle_exit(Duration::from_secs(29 * 60 + 59)));
+        assert!(hidden_idle_exit(Duration::from_secs(30 * 60)));
     }
 }
