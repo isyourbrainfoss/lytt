@@ -723,3 +723,27 @@ keeps it warm and apart from GNOME Podcasts. Checked at 128, 64 and
 
 Revert `feat(icon): orange speech bubble with a sound wave`.
 
+## 0.1.3: cover queue after a fast scroll
+
+### What
+
+A recycled row that moves to another episode withdraws its request for
+the old cover; the job is dropped if nobody else waits for it and it has
+not started. New thumbnail jobs go ahead of older ones (large covers
+still go first), and two worker threads fetch covers.
+
+### Why
+
+On the box, one core, scrolling 300 rows down The Daily (3000 px JPEG
+per episode) left the visible rows on placeholders for more than 80 s
+while the single worker fetched every cover scrolled past, oldest first.
+After the change the visible covers arrived in about 8 s.
+
+### Files
+
+- `src/covers.rs`
+
+### Rollback
+
+Revert `perf(art): drop covers for rows scrolled past and load the newest first`.
+

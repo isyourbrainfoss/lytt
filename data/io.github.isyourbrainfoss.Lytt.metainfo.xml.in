@@ -55,6 +55,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.3" date="2026-11-30">
+      <description>
+        <p>Faster and a new look:</p>
+        <ul>
+          <li>Opening a show, the New list and episode details is much faster, also for shows with thousands of episodes. Long lists now scroll through all episodes without a "Show more" button.</li>
+          <li>Covers for the rows on screen load first, also after a fast scroll.</li>
+          <li>A new app icon: an orange speech bubble with a sound wave.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-11-30">
       <description>
         <p>Easier to use on a phone:</p>
