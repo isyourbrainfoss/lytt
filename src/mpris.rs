@@ -71,6 +71,7 @@ pub enum Cmd {
 struct Shared {
     snap: Mutex<Snap>,
     tx: Mutex<Sender<Cmd>>,
+    poke: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Shared {
@@ -82,6 +83,7 @@ impl Shared {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(cmd);
         }
+        (self.poke)();
     }
 }
 
@@ -269,10 +271,11 @@ pub struct Mpris {
 }
 
 impl Mpris {
-    pub fn start(tx: Sender<Cmd>) -> Result<Self, String> {
+    pub fn start(tx: Sender<Cmd>, poke: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             snap: Mutex::new(Snap::stopped()),
             tx: Mutex::new(tx),
+            poke,
         });
         let instance = format!("{BUS_NAME}.instance{}", std::process::id());
         let conn = zbus::blocking::connection::Builder::session()

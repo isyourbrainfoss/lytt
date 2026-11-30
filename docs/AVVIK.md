@@ -6,6 +6,52 @@ The app was called Podcast GTK during development. Entries below the rename entr
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
+## 2026-11-30 — Battery: no idle timers, release a paused audio device
+
+### What
+
+Nothing polls while the app is paused and no work is queued. The 500 ms UI tick and the 50 ms art poll are gone. A 500 ms tick runs only while audio is playing and the window is on screen (`visible`, mapped, and not `suspended`). While audio is playing but the window is hidden or suspended, a 5 second tick flushes the position, checks the sleep timer, and publishes the MPRIS position. It does not update labels or the blur. Pausing, the end of the stream, or stop cancels the tick.
+
+The position is written every 5 seconds while audio is moving (it was 3 seconds), and still on pause, seek, skip, speed change, stop, end of stream, window close, shutdown, SIGINT and SIGTERM. Those writes also update the in-memory episode position, so reopening the URI seeks to the position that was saved.
+
+Download, feed refresh, chapter fetch, and iTunes search results wake the main loop by writing one byte on a `UnixStream` pair. The art worker and the GStreamer bus watches do the same after they enqueue a message. `unix_fd_add_local` drains the socket and applies the queues. `glib::MainContext::channel` is not in glib 0.21, and no crate was added. A full socket already has a wake pending, so a failed write is ignored.
+
+Playbin keeps a 15 second network buffer (`buffer-duration`, `gint64` nanoseconds) capped at 8 MiB (`buffer-size`, `gint`). The bus is a watch, not a poll. After 5 minutes paused with media loaded (`PAUSED_SINK_RELEASE`), a one-shot flushes the position and sets the pipeline to NULL, which drops the PipeWire or Pulse stream. The position is kept. The next play opens the URI and seeks. `playback::step_sink` and `resume_reopens` are that rule without GStreamer. The hidden-and-paused 30 minute exit is the same one-shot, armed only after the window has been mapped once, and cancelled when the window is shown or playback starts. It still uses “not visible”, not “suspended”.
+
+Suspend inhibit is held only while sound is moving (`should_inhibit`: playing and not buffering). Hide-on-close still follows the intent to play, including during buffering. The portal session is still opened only when the inhibit is acquired. Downloads do not take an inhibit or an application hold. There is no feed refresh and no network poll at startup. The Now playing blur is rendered only when that page is showing and the window is on screen, and only when the cover, size, or scheme changes.
+
+### Why
+
+On the Fairphone 5 a timer that fires twice a second, and a paused audio device, both keep the phone awake. Idle should sleep. A paused episode should still resume at the saved position, including after the audio device has been released.
+
+Database timings are the ones in the startup entry: steady-state open 359 µs, Continue 62 µs, a page of 200 new episodes 297 µs. This desk has no Xvfb and no power meter, so the first frame and the phone’s battery were not measured here. The WAV playback test passes with the buffer properties set, which checks that those GStreamer types are accepted. With audio paused and no worker message, no timeout is armed.
+
+### Files
+
+- `src/playback.rs`
+- `src/player.rs`
+- `src/mpris.rs`
+- `src/covers.rs`
+- `src/window.rs`
+
+### sha256
+
+| File | sha256 |
+|---|---|
+| `src/playback.rs` | `e3c280688fa3e607468e29320743ca73ad3889023c90d64c406935bb86655af4` |
+| `src/player.rs` | `2938f96e7edc54a848fa2f354498e0e3c769e16b8ec69c32041082ef8a999584` |
+| `src/mpris.rs` | `f250dec3b021773bf722d0726e8c72a5416f58d64f114e1237904d272a1425d0` |
+| `src/covers.rs` | `7614d01637216abe53e9e92345622b3b3076580f5e92522e36b31d6c831aace9` |
+| `src/window.rs` | `24e0b8da3704b3e345145b112fbaf3c45639fb3380d32d18397396367330ea87` |
+
+### Off switch
+
+None. There is no variable that brings the always-on tick back, or that keeps the audio device open across a long pause.
+
+### Rollback
+
+Revert this commit. Positions already saved stay valid. The next play opens the stream again if the device was released.
+
 ## 2026-11-30 — Startup: first frame before audio, paged lists, indexes
 
 ### What
@@ -216,7 +262,7 @@ The library is SQLite at `$XDG_DATA_HOME/podcast-gtk/podcast-gtk.db`, or under `
 
 One row (`playback_state.id = 1`) stores the current episode, its position, the speed, and whether playback was started from the queue. Every episode also stores its own `position_ms`. On the next launch the current episode is loaded into the player and seeked, then left paused.
 
-The UI writes the position every 3 seconds while audio is moving, and on pause, seek, skip, speed change, stop, end of stream, window close, shutdown, SIGINT and SIGTERM.
+The UI writes the position every 5 seconds while audio is moving, and on pause, seek, skip, speed change, stop, end of stream, window close, shutdown, SIGINT and SIGTERM. The interval was 3 seconds until the battery entry.
 
 An episode becomes played when the position is past 0 and either it has reached 95% of the duration or 30 seconds remain, whichever comes first. Episodes of 30 seconds or less use only the 95% mark. An unknown duration is marked only when the stream ends. Pressing play does not mark it played. Seeking backwards does not clear the played flag.
 

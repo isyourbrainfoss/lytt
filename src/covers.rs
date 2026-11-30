@@ -14,6 +14,7 @@ use lytt::art;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 const MEMORY_CAP: usize = 36;
@@ -235,12 +236,14 @@ pub struct ArtBoard {
 }
 
 impl ArtBoard {
-    pub fn new() -> Self {
+    /// `poke` runs on the worker after a cover is ready or has failed, so the
+    /// main loop can apply it without a timer.
+    pub fn with_poke(poke: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (msg_tx, msg_rx) = mpsc::channel::<ArtMsg>();
         let _ = std::thread::Builder::new()
             .name("lytt-art".into())
-            .spawn(move || art_worker(job_rx, msg_tx));
+            .spawn(move || art_worker(job_rx, msg_tx, poke));
         Self {
             memory: RefCell::new(Memory::new()),
             inflight: RefCell::new(HashSet::new()),
@@ -390,7 +393,7 @@ fn clear_cover(picture: &gtk::Picture, placeholder: &gtk::Image) {
     placeholder.set_visible(true);
 }
 
-fn art_worker(jobs: Receiver<Job>, out: Sender<ArtMsg>) {
+fn art_worker(jobs: Receiver<Job>, out: Sender<ArtMsg>, poke: Arc<dyn Fn() + Send + Sync>) {
     while let Ok(job) = jobs.recv() {
         let msg = match art::ensure_cached(&job.url, job.edge) {
             Ok(path) => ArtMsg::Ready {
@@ -409,5 +412,6 @@ fn art_worker(jobs: Receiver<Job>, out: Sender<ArtMsg>) {
         if out.send(msg).is_err() {
             break;
         }
+        poke();
     }
 }

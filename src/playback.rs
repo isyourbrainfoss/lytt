@@ -13,7 +13,10 @@ pub const SKIP_FORWARD_DEFAULT_MS: i64 = 30_000;
 pub const PLAYED_FRACTION: f64 = 0.95;
 pub const PLAYED_REMAINING_MS: i64 = 30_000;
 /// How often the UI writes the playhead while audio is moving.
-pub const POSITION_FLUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+pub const POSITION_FLUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a paused pipeline may keep the audio device. After this the
+/// device is released and the next play opens the URI again.
+pub const PAUSED_SINK_RELEASE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 pub const MIN_SPEED: f64 = 0.5;
 pub const MAX_SPEED: f64 = 2.0;
 
@@ -167,6 +170,54 @@ pub fn playback_status_name(playing: bool, has_media: bool) -> &'static str {
     }
 }
 
+/// Suspend inhibit is held only while sound is actually moving. Buffering
+/// leaves the pipeline in Playing but produces nothing, so the phone may sleep.
+/// Downloads never call this.
+pub fn should_inhibit(user_playing: bool, buffering: bool) -> bool {
+    user_playing && !buffering
+}
+
+/// Audio device, independent of GStreamer. `Released` means the pipeline is
+/// NULL and a resume has to open the URI and seek to the saved position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sink {
+    Released,
+    Paused,
+    Playing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkEvent {
+    Load,
+    Play,
+    Pause,
+    /// Time spent continuously paused.
+    PausedFor(std::time::Duration),
+    Stop,
+    End,
+}
+
+pub fn step_sink(state: Sink, event: SinkEvent) -> Sink {
+    match event {
+        SinkEvent::Stop | SinkEvent::End => Sink::Released,
+        SinkEvent::Load => Sink::Paused,
+        SinkEvent::Play => Sink::Playing,
+        SinkEvent::Pause => match state {
+            Sink::Released => Sink::Released,
+            Sink::Paused | Sink::Playing => Sink::Paused,
+        },
+        SinkEvent::PausedFor(waited) => match state {
+            Sink::Paused if waited >= PAUSED_SINK_RELEASE => Sink::Released,
+            other => other,
+        },
+    }
+}
+
+/// A released device has no pipeline. Resuming seeks only after `open`.
+pub fn resume_reopens(state: Sink) -> bool {
+    matches!(state, Sink::Released)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +348,51 @@ mod tests {
         assert!(!hidden_idle_exit(Duration::from_secs(0)));
         assert!(!hidden_idle_exit(Duration::from_secs(29 * 60 + 59)));
         assert!(hidden_idle_exit(Duration::from_secs(30 * 60)));
+    }
+
+    #[test]
+    fn paused_sink_releases_after_five_minutes_and_resume_reopens() {
+        use std::time::Duration;
+        assert_eq!(step_sink(Sink::Released, SinkEvent::Load), Sink::Paused);
+        assert_eq!(step_sink(Sink::Paused, SinkEvent::Play), Sink::Playing);
+        assert_eq!(step_sink(Sink::Playing, SinkEvent::Pause), Sink::Paused);
+        assert_eq!(
+            step_sink(
+                Sink::Paused,
+                SinkEvent::PausedFor(Duration::from_secs(5 * 60 - 1))
+            ),
+            Sink::Paused
+        );
+        assert_eq!(
+            step_sink(Sink::Paused, SinkEvent::PausedFor(PAUSED_SINK_RELEASE)),
+            Sink::Released
+        );
+        // Playing or already released ignores the pause clock.
+        assert_eq!(
+            step_sink(
+                Sink::Playing,
+                SinkEvent::PausedFor(Duration::from_secs(10 * 60))
+            ),
+            Sink::Playing
+        );
+        assert_eq!(
+            step_sink(Sink::Released, SinkEvent::PausedFor(PAUSED_SINK_RELEASE)),
+            Sink::Released
+        );
+        assert_eq!(step_sink(Sink::Released, SinkEvent::Pause), Sink::Released);
+        assert_eq!(step_sink(Sink::Playing, SinkEvent::Stop), Sink::Released);
+        assert_eq!(step_sink(Sink::Paused, SinkEvent::End), Sink::Released);
+        assert_eq!(step_sink(Sink::Released, SinkEvent::Play), Sink::Playing);
+        assert!(resume_reopens(Sink::Released));
+        assert!(!resume_reopens(Sink::Paused));
+        assert!(!resume_reopens(Sink::Playing));
+    }
+
+    #[test]
+    fn inhibit_only_while_sound_is_moving() {
+        assert!(should_inhibit(true, false));
+        assert!(!should_inhibit(true, true));
+        assert!(!should_inhibit(false, false));
+        assert!(!should_inhibit(false, true));
     }
 }

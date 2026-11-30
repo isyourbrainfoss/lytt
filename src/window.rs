@@ -15,8 +15,12 @@ use lytt::playback::{self, Transport};
 use lytt::player::{Event, Player, SinkPref};
 use lytt::store::Store;
 use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const VIEWS: &[(&str, &str, &str, &str)] = &[
@@ -97,6 +101,49 @@ struct PlayState {
     shown_position: i64,
 }
 
+/// Wakes the main loop. The closure writes one byte; the UI thread drains it.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+struct WorkTx {
+    tx: Sender<Work>,
+    poke: Wake,
+}
+
+impl WorkTx {
+    fn send(&self, work: Work) -> bool {
+        let ok = self.tx.send(work).is_ok();
+        (self.poke)();
+        ok
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TickMode {
+    Off,
+    /// 500 ms: progress labels while the window is on screen.
+    Ui,
+    /// Position flush and the sleep timer while playing off screen.
+    Flush,
+}
+
+fn make_wake() -> (Wake, UnixStream) {
+    let (read, write) = UnixStream::pair().expect("lytt: wake socket");
+    read.set_nonblocking(true).expect("lytt: wake socket");
+    write.set_nonblocking(true).expect("lytt: wake socket");
+    let write = Arc::new(Mutex::new(write));
+    let poke_write = Arc::clone(&write);
+    let wake: Wake = Arc::new(move || {
+        let mut socket = match poke_write.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // One unread byte is enough. A full buffer means a wake is pending.
+        let _ = socket.write(&[1]);
+    });
+    (wake, read)
+}
+
 pub struct Window {
     app: adw::Application,
     win: adw::ApplicationWindow,
@@ -137,12 +184,22 @@ pub struct Window {
     mpris: RefCell<Option<mpris::Mpris>>,
     mpris_rx: RefCell<Receiver<Cmd>>,
     work_rx: RefCell<Receiver<Work>>,
-    work_tx: Sender<Work>,
+    work_tx: WorkTx,
+    wake: Wake,
+    tick_mode: Cell<TickMode>,
+    tick_source: RefCell<Option<glib::SourceId>>,
+    /// True while `on_play_tick` is on the stack. The running source is ended
+    /// with `ControlFlow::Break` instead of `SourceId::remove`.
+    in_tick: Cell<bool>,
+    tick_break: Cell<bool>,
+    sink_release: RefCell<Option<glib::SourceId>>,
+    hidden_exit: RefCell<Option<glib::SourceId>>,
+    shown_once: Cell<bool>,
+    buffering: Cell<bool>,
     play: RefCell<PlayState>,
     hits: RefCell<Vec<ItunesHit>>,
     inhibit: Inhibit,
     capture: Cell<bool>,
-    hidden_paused_since: Cell<Option<Instant>>,
     /// Episodes with a download thread running, so each is fetched once.
     downloading: RefCell<std::collections::HashSet<i64>>,
     me: RefCell<Weak<Window>>,
@@ -167,7 +224,12 @@ impl Window {
                 settings.set_gtk_enable_animations(false);
             }
         }
+        let (wake, wake_read) = make_wake();
         let (work_tx, work_rx) = mpsc::channel();
+        let work_tx = WorkTx {
+            tx: work_tx,
+            poke: wake.clone(),
+        };
         // Replaced once MPRIS starts, after the first frame. Dropping the
         // sender makes `try_recv` return immediately until then.
         let (mpris_tx, mpris_rx) = mpsc::channel();
@@ -289,7 +351,7 @@ impl Window {
             bar_open: bar.open,
             np_page: RefCell::new(None),
             np: RefCell::new(None),
-            art: crate::covers::ArtBoard::new(),
+            art: crate::covers::ArtBoard::with_poke(wake.clone()),
             bound_art: RefCell::new(None),
             large_art: RefCell::new(None),
             blur_key: RefCell::new(None),
@@ -304,6 +366,15 @@ impl Window {
             mpris_rx: RefCell::new(mpris_rx),
             work_rx: RefCell::new(work_rx),
             work_tx,
+            wake,
+            tick_mode: Cell::new(TickMode::Off),
+            tick_source: RefCell::new(None),
+            in_tick: Cell::new(false),
+            tick_break: Cell::new(false),
+            sink_release: RefCell::new(None),
+            hidden_exit: RefCell::new(None),
+            shown_once: Cell::new(false),
+            buffering: Cell::new(false),
             play: RefCell::new(PlayState {
                 episode: None,
                 from_queue: false,
@@ -317,7 +388,6 @@ impl Window {
             hits: RefCell::new(Vec::new()),
             inhibit: Inhibit::new(app),
             capture: Cell::new(capture),
-            hidden_paused_since: Cell::new(None),
             downloading: RefCell::new(std::collections::HashSet::new()),
             me: RefCell::new(Weak::new()),
             trace,
@@ -344,20 +414,15 @@ impl Window {
         }
         // Connect before present so the map handler sees the first paint.
         this.arm_first_frame();
+        let visible = this.clone();
+        this.win
+            .connect_visible_notify(move |_| visible.on_shell_changed());
+        let suspended = this.clone();
+        this.win
+            .connect_suspended_notify(move |_| suspended.on_shell_changed());
         this.trace.mark("window");
         this.win.present();
-        // These ticks stay until the battery pass replaces them with wakes.
-        // Screenshots still drain art through the 50 ms poll.
-        let tick = this.clone();
-        glib::timeout_add_local(Duration::from_millis(500), move || {
-            tick.on_tick();
-            glib::ControlFlow::Continue
-        });
-        let art_tick = this.clone();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            art_tick.drain_art();
-            glib::ControlFlow::Continue
-        });
+        this.attach_wake(wake_read);
         let theme = this.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| {
             *theme.blur_key.borrow_mut() = None;
@@ -372,6 +437,9 @@ impl Window {
         let this = self.rc();
         let win = this.win.clone();
         win.connect_map(move |win| {
+            // present() can run before the window is mapped. The hidden-exit
+            // timer must not start in that gap.
+            this.shown_once.set(true);
             if this.first_frame_seen.get() {
                 return;
             }
@@ -480,14 +548,14 @@ impl Window {
         } else {
             SinkPref::Auto
         };
-        match Player::new(pref) {
+        match Player::with_wake(pref, self.wake.clone()) {
             Ok(player) => {
                 *self.player.borrow_mut() = Some(player);
                 true
             }
             Err(err) => {
                 eprintln!("lytt: audio: {err}");
-                match Player::new(SinkPref::Fake) {
+                match Player::with_wake(SinkPref::Fake, self.wake.clone()) {
                     Ok(player) => {
                         *self.player.borrow_mut() = Some(player);
                         true
@@ -508,7 +576,7 @@ impl Window {
         let (tx, rx) = mpsc::channel();
         *self.mpris_rx.borrow_mut() = rx;
         // No session bus is normal in a headless benchmark. Stay quiet.
-        if let Ok(mpris) = mpris::Mpris::start(tx) {
+        if let Ok(mpris) = mpris::Mpris::start(tx, self.wake.clone()) {
             *self.mpris.borrow_mut() = Some(mpris);
         }
     }
@@ -591,6 +659,13 @@ impl Window {
         }
     }
 
+    fn audio_release_device(&self) {
+        if let Some(player) = self.player.borrow().as_ref() {
+            player.release_device();
+        }
+        self.buffering.set(false);
+    }
+
     fn np(&self) -> Option<NowPlaying> {
         self.np.borrow().clone()
     }
@@ -606,17 +681,25 @@ impl Window {
     }
 
     pub fn flush_position(&self) {
-        let Some(episode) = self.play.borrow().episode.clone() else {
+        let Some(id) = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id)
+        else {
             return;
         };
         let position = self.current_position();
         let from_queue = self.play.borrow().from_queue;
         let speed = self.play.borrow().speed;
-        let _ = self
-            .store
-            .save_position(episode.id, position, from_queue, speed);
-        self.play.borrow_mut().shown_position = position;
-        self.play.borrow_mut().last_flush = Instant::now();
+        let _ = self.store.save_position(id, position, from_queue, speed);
+        let mut play = self.play.borrow_mut();
+        play.shown_position = position;
+        if let Some(episode) = play.episode.as_mut() {
+            episode.position_ms = position;
+        }
+        play.last_flush = Instant::now();
     }
 
     fn wire(&self, refresh_btn: gtk::Button, add_btn: gtk::Button) {
@@ -827,6 +910,7 @@ impl Window {
     fn install_signals(&self) {
         for signal in [libc_sigint(), libc_sigterm()] {
             let weak = Rc::downgrade(&self.rc());
+            // The returned id does not disarm the handler when dropped.
             glib::unix_signal_add_local(signal, move || {
                 if let Some(window) = weak.upgrade() {
                     window.flush_position();
@@ -1209,7 +1293,7 @@ impl Window {
         self.refresh_chrome();
         self.publish_mpris(false);
         // Do not quit when hidden: the lock screen, the car or a headset may
-        // press play again. on_tick() exits after HIDDEN_PAUSED_EXIT instead.
+        // press play again. A one-shot exits after HIDDEN_PAUSED_EXIT instead.
     }
 
     fn user_stop(&self) {
@@ -1226,11 +1310,17 @@ impl Window {
         if self.audio_has_media() {
             self.audio_seek(ms);
         }
-        self.play.borrow_mut().shown_position = ms;
+        {
+            let mut play = self.play.borrow_mut();
+            play.shown_position = ms;
+            if let Some(current) = play.episode.as_mut() {
+                current.position_ms = ms;
+            }
+            play.last_flush = Instant::now();
+        }
         let from_queue = self.play.borrow().from_queue;
         let speed = self.play.borrow().speed;
         let _ = self.store.save_position(episode.id, ms, from_queue, speed);
-        self.play.borrow_mut().last_flush = Instant::now();
         self.refresh_chrome();
         self.publish_mpris(true);
     }
@@ -1259,50 +1349,154 @@ impl Window {
         }
     }
 
-    /// Hidden and paused for HIDDEN_PAUSED_EXIT: save and exit. Hidden and
-    /// playing, or visible: keep running.
-    fn check_hidden_idle(&self) {
-        let hidden_paused = !self.win.is_visible() && !self.audio_playing();
-        if !hidden_paused {
-            self.hidden_paused_since.set(None);
-            return;
+    /// The window is on screen. Suspended (Phosh covers the app) counts as hidden
+    /// for painting, but not for the 30 minute quit, which still uses `is_visible`.
+    fn chrome_visible(&self) -> bool {
+        self.win.is_visible() && self.win.is_mapped() && !self.win.is_suspended()
+    }
+
+    fn now_playing_showing(&self) -> bool {
+        self.nav
+            .visible_page()
+            .and_then(|page| page.tag())
+            .as_deref()
+            == Some("now-playing")
+    }
+
+    fn on_shell_changed(&self) {
+        self.sync_runtime();
+        if self.chrome_visible() {
+            self.refresh_chrome();
         }
-        let since = match self.hidden_paused_since.get() {
-            Some(since) => since,
-            None => {
-                let now = Instant::now();
-                self.hidden_paused_since.set(Some(now));
-                now
+    }
+
+    fn attach_wake(&self, read: UnixStream) {
+        let fd = read.as_raw_fd();
+        let incoming = Rc::new(RefCell::new(read));
+        let this = self.rc();
+        // `SourceId` does not remove the watch on drop. The closure owns the
+        // read end, so the descriptor stays open for the process.
+        glib::unix_fd_add_local(
+            fd,
+            glib::IOCondition::IN | glib::IOCondition::HUP,
+            move |_fd, _cond| {
+                let mut buf = [0u8; 256];
+                loop {
+                    match incoming.borrow_mut().read(&mut buf) {
+                        Ok(0) => return glib::ControlFlow::Break,
+                        Ok(_) => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return glib::ControlFlow::Break,
+                    }
+                }
+                this.on_wake();
+                glib::ControlFlow::Continue
+            },
+        );
+        // Covers requested while the window was built may already be queued.
+        self.on_wake();
+    }
+
+    fn on_wake(&self) {
+        self.drain_work();
+        self.drain_mpris();
+        self.drain_art();
+        if !self.capture.get() {
+            self.apply_player_events();
+        }
+    }
+
+    fn apply_player_events(&self) {
+        let events = self.audio_poll();
+        let mut inhibit_changed = false;
+        for event in events {
+            match event {
+                Event::Eos => self.on_eos(),
+                Event::Error(err) => {
+                    if self.buffering.replace(false) {
+                        inhibit_changed = true;
+                    }
+                    self.toast(&err);
+                }
+                Event::Duration(ms) => self.note_duration(ms),
+                Event::Buffering(percent) => {
+                    let buffering = percent < 100;
+                    if self.buffering.replace(buffering) != buffering {
+                        inhibit_changed = true;
+                    }
+                }
             }
-        };
-        if playback::hidden_idle_exit(since.elapsed()) {
-            self.flush_position();
-            self.inhibit.set_playing(false);
-            self.app.quit();
+        }
+        if inhibit_changed {
+            self.sync_inhibit();
         }
     }
 
     fn sync_inhibit(&self) {
         let playing = self.audio_playing();
-        self.inhibit.set_playing(playing);
+        if !playing {
+            self.buffering.set(false);
+        }
+        let hold = playback::should_inhibit(playing, self.buffering.get());
+        self.inhibit.set_playing(hold);
+        // Hide-on-close follows the intent to keep playing, including while
+        // the stream is buffering.
         self.win.set_hide_on_close(playing);
+        self.sync_runtime();
     }
 
-    fn on_tick(&self) {
-        self.drain_work();
-        self.drain_mpris();
-        if self.capture.get() {
+    /// Timers exist only while something is in progress. Nothing here polls
+    /// when the queue is idle and audio is paused.
+    fn sync_runtime(&self) {
+        self.sync_ticks();
+        self.sync_sink_release();
+        self.sync_hidden_exit();
+    }
+
+    fn sync_ticks(&self) {
+        let mode = if self.capture.get() || !self.audio_playing() {
+            TickMode::Off
+        } else if self.chrome_visible() {
+            TickMode::Ui
+        } else {
+            TickMode::Flush
+        };
+        if self.tick_mode.get() == mode {
             return;
         }
-        self.check_hidden_idle();
-        let events = self.audio_poll();
-        for event in events {
-            match event {
-                Event::Eos => self.on_eos(),
-                Event::Error(err) => self.toast(&err),
-                Event::Duration(ms) => self.note_duration(ms),
+        self.tick_mode.set(mode);
+        self.disarm_tick();
+        let this = self.rc();
+        let id = match mode {
+            TickMode::Off => return,
+            TickMode::Ui => {
+                glib::timeout_add_local(Duration::from_millis(500), move || this.on_play_tick(true))
             }
+            TickMode::Flush => glib::timeout_add_local(playback::POSITION_FLUSH_EVERY, move || {
+                this.on_play_tick(false)
+            }),
+        };
+        *self.tick_source.borrow_mut() = Some(id);
+    }
+
+    /// Drop the play tick. From inside the tick, glib destroys it when the
+    /// callback returns `Break`. From anywhere else, `SourceId::remove` does.
+    fn disarm_tick(&self) {
+        let Some(id) = self.tick_source.borrow_mut().take() else {
+            return;
+        };
+        if self.in_tick.get() {
+            self.tick_break.set(true);
+        } else {
+            id.remove();
         }
+    }
+
+    fn on_play_tick(&self, paint: bool) -> glib::ControlFlow {
+        self.in_tick.set(true);
+        self.tick_break.set(false);
+        self.apply_player_events();
         if self.audio_playing() {
             let position = self.audio_position_ms();
             self.play.borrow_mut().shown_position = position;
@@ -1312,19 +1506,80 @@ impl Window {
             if self.play.borrow().last_flush.elapsed() >= playback::POSITION_FLUSH_EVERY {
                 self.flush_position();
             }
-            let until = self.play.borrow().sleep_until;
-            if let Some(until) = until {
+            let mut slept = false;
+            if let Some(until) = self.play.borrow().sleep_until {
                 if Instant::now() >= until {
                     self.play.borrow_mut().sleep_until = None;
                     self.set_np_sleep("Sleep");
                     self.toast("Sleep timer");
                     self.user_pause();
-                    return;
+                    slept = true;
                 }
             }
+            if !slept {
+                if paint && self.chrome_visible() {
+                    self.refresh_chrome();
+                }
+                self.publish_mpris(false);
+            }
+        } else {
+            self.sync_runtime();
         }
-        self.refresh_chrome();
-        self.publish_mpris(false);
+        let stop = self.tick_break.get();
+        self.in_tick.set(false);
+        if stop {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    }
+
+    fn sync_sink_release(&self) {
+        let hold_device = !self.capture.get() && !self.audio_playing() && self.audio_has_media();
+        if !hold_device {
+            cancel_source(&self.sink_release);
+            return;
+        }
+        if self.sink_release.borrow().is_some() {
+            return;
+        }
+        let this = self.rc();
+        let id = glib::timeout_add_local_once(playback::PAUSED_SINK_RELEASE, move || {
+            // Already dispatched. `SourceId::remove` would look the id up again.
+            this.sink_release.borrow_mut().take();
+            if this.audio_playing() || !this.audio_has_media() {
+                return;
+            }
+            // Position is still queryable until the pipeline goes NULL.
+            this.flush_position();
+            this.audio_release_device();
+            this.sync_inhibit();
+        });
+        *self.sink_release.borrow_mut() = Some(id);
+    }
+
+    /// Hidden and paused for HIDDEN_PAUSED_EXIT: save and exit. Hidden and
+    /// playing, or visible: keep running. Not armed before the first map.
+    fn sync_hidden_exit(&self) {
+        let hidden_paused =
+            self.shown_once.get() && !self.win.is_visible() && !self.audio_playing();
+        if !hidden_paused {
+            cancel_source(&self.hidden_exit);
+            return;
+        }
+        if self.hidden_exit.borrow().is_some() {
+            return;
+        }
+        let this = self.rc();
+        let id = glib::timeout_add_local_once(playback::HIDDEN_PAUSED_EXIT, move || {
+            this.hidden_exit.borrow_mut().take();
+            if this.shown_once.get() && !this.win.is_visible() && !this.audio_playing() {
+                this.flush_position();
+                this.inhibit.set_playing(false);
+                this.app.quit();
+            }
+        });
+        *self.hidden_exit.borrow_mut() = Some(id);
     }
 
     fn note_duration(&self, ms: i64) {
@@ -2368,6 +2623,10 @@ impl Window {
     }
 
     fn maybe_render_blur(&self) {
+        // Blur is a GPU snapshot. Skip it unless Now playing is actually showing.
+        if !self.chrome_visible() || !self.now_playing_showing() {
+            return;
+        }
         let Some(np) = self.np() else {
             return;
         };
@@ -2556,7 +2815,7 @@ fn has_local_file(episode: &Episode) -> bool {
 
 /// Worker-thread body of a download. The episode is only marked downloaded
 /// after `net::download_to` has renamed a complete file into place.
-fn run_download(store: &Store, tx: &Sender<Work>, episode: &Episode, quiet: bool) {
+fn run_download(store: &Store, tx: &WorkTx, episode: &Episode, quiet: bool) {
     let dir = lytt::paths::downloads_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
         if !quiet {
@@ -3121,6 +3380,13 @@ fn replace_child(parent: &gtk::Widget, old: &gtk::Widget, new_child: &impl IsA<g
     if let Some(box_) = parent.downcast_ref::<gtk::Box>() {
         box_.remove(old);
         box_.append(new_child);
+    }
+}
+
+/// `glib::SourceId` does not remove the source when dropped.
+fn cancel_source(slot: &RefCell<Option<glib::SourceId>>) {
+    if let Some(id) = slot.borrow_mut().take() {
+        id.remove();
     }
 }
 

@@ -4,14 +4,32 @@
 //!
 //! Uncompressed WAV is also played on a small `filesrc ! rawaudioparse`
 //! pipeline when the `wavparse` element is not installed. The UI asks for
-//! position on a timer; this type does not touch SQLite.
+//! position while audio is playing; this type does not touch SQLite.
+//!
+//! Network streams keep about 15 seconds or 8 MiB of buffer. After a long
+//! pause, [`Player::release_device`] drops the pipeline to NULL so the audio
+//! server can sleep. The position is kept. The next [`Player::open`] seeks
+//! back.
 
 use crate::playback;
 use gst::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
+
+/// Wakes the UI thread after a bus message. A no-op is fine in tests.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+fn noop_wake() -> Wake {
+    Arc::new(|| {})
+}
+
+/// Network buffer: 15 seconds, capped at 8 MiB. `buffer-duration` is
+/// nanoseconds (`gint64`). `buffer-size` is bytes (`gint`).
+const BUFFER_DURATION_NS: i64 = 15 * 1_000_000_000;
+const BUFFER_SIZE_BYTES: i32 = 8 * 1024 * 1024;
 
 pub enum SinkPref {
     /// pipewiresink, then pulsesink, then autoaudiosink, then fakesink.
@@ -25,6 +43,8 @@ pub enum Event {
     Eos,
     Error(String),
     Duration(i64),
+    /// Playbin buffering percent. Below 100 the stream is not moving.
+    Buffering(i32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,14 +83,21 @@ pub struct Player {
     rate: Cell<f64>,
     pending_seek: Cell<Option<i64>>,
     sink: SinkPref,
+    wake: Wake,
 }
 
 impl Player {
     pub fn new(sink: SinkPref) -> Result<Self, String> {
+        Self::with_wake(sink, noop_wake())
+    }
+
+    pub fn with_wake(sink: SinkPref, wake: Wake) -> Result<Self, String> {
         gst::init().map_err(|e| e.to_string())?;
         let playbin = gst::ElementFactory::make("playbin")
             .build()
             .map_err(|e| e.to_string())?;
+        playbin.set_property("buffer-duration", BUFFER_DURATION_NS);
+        playbin.set_property("buffer-size", BUFFER_SIZE_BYTES);
         let video = fake_sink(false)?;
         playbin.set_property("video-sink", &video);
         let audio = make_sink(&sink)?;
@@ -78,23 +105,32 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         let tx_watch = tx.clone();
         let watched = playbin.clone();
+        let wake_watch = wake.clone();
         let watch = playbin
             .bus()
             .ok_or("playbin has no bus")?
             .add_watch(move |_, message| {
-                match message.view() {
-                    gst::MessageView::Eos(..) => {
-                        let _ = tx_watch.send(Event::Eos);
-                    }
-                    gst::MessageView::Error(error) => {
-                        let _ = tx_watch.send(Event::Error(error.error().to_string()));
+                let sent = match message.view() {
+                    gst::MessageView::Eos(..) => tx_watch.send(Event::Eos).is_ok(),
+                    gst::MessageView::Error(error) => tx_watch
+                        .send(Event::Error(error.error().to_string()))
+                        .is_ok(),
+                    gst::MessageView::Buffering(buffering) => {
+                        tx_watch.send(Event::Buffering(buffering.percent())).is_ok()
                     }
                     gst::MessageView::DurationChanged(_) | gst::MessageView::AsyncDone(_) => {
                         if let Some(duration) = watched.query_duration::<gst::ClockTime>() {
-                            let _ = tx_watch.send(Event::Duration(duration.mseconds() as i64));
+                            tx_watch
+                                .send(Event::Duration(duration.mseconds() as i64))
+                                .is_ok()
+                        } else {
+                            false
                         }
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if sent {
+                    wake_watch();
                 }
                 gst::glib::ControlFlow::Continue
             })
@@ -112,6 +148,7 @@ impl Player {
             rate: Cell::new(1.0),
             pending_seek: Cell::new(None),
             sink,
+            wake,
         })
     }
 
@@ -175,6 +212,21 @@ impl Player {
         if let Some(pcm) = self.pcm.borrow_mut().take() {
             let _ = pcm.pipeline.set_state(gst::State::Null);
         }
+    }
+
+    /// Drop the audio device and keep the last position. `has_media` becomes
+    /// false, so the next play goes through `open` and seeks back. Query the
+    /// position before calling this; a NULL pipeline cannot answer it.
+    pub fn release_device(&self) {
+        let pos = self.position_ms();
+        self.playing.set(false);
+        self.pending_seek.set(None);
+        let _ = self.playbin.set_state(gst::State::Null);
+        if let Some(pcm) = self.pcm.borrow_mut().take() {
+            let _ = pcm.pipeline.set_state(gst::State::Null);
+        }
+        self.mode.set(Mode::None);
+        self.position.set(pos);
     }
 
     pub fn seek_ms(&self, ms: i64) {
@@ -378,18 +430,20 @@ impl Player {
         gst::Element::link_many([&src, &parse, &convert, &resample, &sink])
             .map_err(|e| e.to_string())?;
         let tx = self.tx.clone();
+        let wake = self.wake.clone();
         let watch = pipeline
             .bus()
             .ok_or("pcm pipeline has no bus")?
             .add_watch(move |_, message| {
-                match message.view() {
-                    gst::MessageView::Eos(..) => {
-                        let _ = tx.send(Event::Eos);
-                    }
+                let sent = match message.view() {
+                    gst::MessageView::Eos(..) => tx.send(Event::Eos).is_ok(),
                     gst::MessageView::Error(error) => {
-                        let _ = tx.send(Event::Error(error.error().to_string()));
+                        tx.send(Event::Error(error.error().to_string())).is_ok()
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if sent {
+                    wake();
                 }
                 gst::glib::ControlFlow::Continue
             })
