@@ -62,6 +62,17 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+`LYTT_TRACE=1` prints `trace: <label>-handler <ms>` (time inside the handler) and `trace: <label> <ms>` (time until the next painted frame) for opening a show, going back, switching views, episode details, play, Show more, subscribe search results, Now playing, and cover-art apply. Unset, it prints nothing.
+
+`LYTT_BENCH=1` turns that trace on and, after the first frame, drives the same actions on the library in `LYTT_DATA_DIR`, then quits. Seed a library with `cargo run --release --example benchseed -- <dir> 20 300 1500` (the last number is an extra show of that many episodes). One headless run:
+
+```sh
+gtk4-broadwayd :5 &
+GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 LYTT_SIZE=360x720 \
+  LYTT_DATA_DIR=<dir> LYTT_CACHE_DIR=<cache> LYTT_BENCH=1 \
+  target/release/lytt
+```
+
 Screenshots of the demo library (needs a display, or `xvfb-run`):
 
 ```sh

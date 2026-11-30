@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod covers;
+mod interact;
 mod startup;
 mod window;
 

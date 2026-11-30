@@ -211,6 +211,33 @@ impl Store {
         )
     }
 
+    /// Show with the most episodes. Counts rows; it does not read descriptions.
+    /// Used by `LYTT_BENCH` so the timed open is not warmed by a full scan.
+    pub fn largest_show_id(&self) -> Result<Option<i64>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT show_id FROM episodes GROUP BY show_id \
+             ORDER BY COUNT(*) DESC, show_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    /// Newest episode of a show, id only.
+    pub fn newest_episode_id(&self, show_id: i64) -> Result<Option<i64>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id FROM episodes WHERE show_id = ?1 \
+             ORDER BY published DESC, id DESC LIMIT 1",
+            params![show_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     /// Started and not yet played.
     pub fn continue_list(&self) -> Result<Vec<Episode>> {
         self.query_episodes(

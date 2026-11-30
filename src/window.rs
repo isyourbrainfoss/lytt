@@ -262,6 +262,8 @@ pub struct Window {
     refresh_errors: RefCell<std::collections::HashMap<i64, String>>,
     /// Background refreshes: errors are kept for the show page, no toasts.
     quiet_refresh: RefCell<HashSet<i64>>,
+    /// Re-entry guard so a sidebar select inside `show_view` is not traced twice.
+    in_show_view: Cell<bool>,
 }
 
 impl Window {
@@ -477,6 +479,7 @@ impl Window {
             refreshing: RefCell::new(std::collections::HashSet::new()),
             refresh_errors: RefCell::new(std::collections::HashMap::new()),
             quiet_refresh: RefCell::new(HashSet::new()),
+            in_show_view: Cell::new(false),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.wire(refresh_btn, add_btn);
@@ -593,17 +596,228 @@ impl Window {
             }
             // New episodes without a manual refresh: once shortly after
             // start, off the first-frame path, then every two hours.
-            let this = self.rc();
-            glib::timeout_add_local_once(STARTUP_REFRESH_DELAY, move || {
-                this.refresh_stale(STARTUP_REFRESH_AGE);
-            });
-            let this = self.rc();
-            glib::timeout_add_local(PERIODIC_REFRESH, move || {
-                this.refresh_stale(PERIODIC_REFRESH - Duration::from_secs(600));
-                glib::ControlFlow::Continue
-            });
+            // A scripted bench must not start a feed refresh under the timings.
+            if !crate::interact::bench() {
+                let this = self.rc();
+                glib::timeout_add_local_once(STARTUP_REFRESH_DELAY, move || {
+                    this.refresh_stale(STARTUP_REFRESH_AGE);
+                });
+                let this = self.rc();
+                glib::timeout_add_local(PERIODIC_REFRESH, move || {
+                    this.refresh_stale(PERIODIC_REFRESH - Duration::from_secs(600));
+                    glib::ControlFlow::Continue
+                });
+            }
         }
         self.trace.mark("deferred");
+        if crate::interact::bench() {
+            let this = self.rc();
+            glib::idle_add_local_once(move || this.bench_step(0));
+        }
+    }
+
+    /// Scripted pass for `LYTT_BENCH`. Each step runs, then the next one is
+    /// scheduled after the following painted frame (or a 1.5 s fallback).
+    fn bench_step(&self, step: usize) {
+        let cont = match step {
+            0 => {
+                self.bench_open_largest_show();
+                true
+            }
+            1 => {
+                self.nav.pop();
+                true
+            }
+            2 => {
+                self.show_view("continue");
+                true
+            }
+            3 => {
+                self.show_view("queue");
+                true
+            }
+            4 => {
+                self.show_view("new");
+                true
+            }
+            5 => {
+                self.bench_show_more();
+                true
+            }
+            6 => {
+                self.show_view("shows");
+                true
+            }
+            7 => {
+                self.show_view("downloads");
+                true
+            }
+            8 => {
+                self.bench_open_episode();
+                true
+            }
+            9 => {
+                self.nav.pop();
+                true
+            }
+            10 => {
+                self.open_now_playing();
+                true
+            }
+            11 => {
+                self.nav.pop();
+                true
+            }
+            12 => {
+                self.bench_press_play();
+                true
+            }
+            13 => {
+                self.bench_search_results();
+                true
+            }
+            14 => {
+                self.bench_request_cover();
+                true
+            }
+            _ => {
+                self.bench_finish_cover(0);
+                false
+            }
+        };
+        if cont {
+            self.bench_after_frame(step);
+        }
+    }
+
+    fn bench_after_frame(&self, step: usize) {
+        let gate = Rc::new(Cell::new(true));
+        let advance: Rc<dyn Fn()> = {
+            let this = self.rc();
+            let gate = gate.clone();
+            Rc::new(move || {
+                if !gate.replace(false) {
+                    return;
+                }
+                let this = this.clone();
+                glib::timeout_add_local_once(Duration::from_millis(40), move || {
+                    this.bench_step(step + 1);
+                });
+            })
+        };
+        if let Some(clock) = self.win.frame_clock() {
+            let advance = advance.clone();
+            let id_slot: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
+            let slot = id_slot.clone();
+            let win = self.win.clone();
+            let id = clock.connect_after_paint(move |_| {
+                if let Some(id) = slot.borrow_mut().take() {
+                    if let Some(clock) = win.frame_clock() {
+                        clock.disconnect(id);
+                    }
+                }
+                advance();
+            });
+            *id_slot.borrow_mut() = Some(id);
+        }
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || advance());
+    }
+
+    fn bench_open_largest_show(&self) {
+        match self.store.largest_show_id() {
+            Ok(Some(id)) => self.open_show(id),
+            Ok(None) => eprintln!("lytt: bench: library has no shows"),
+            Err(err) => eprintln!("lytt: bench: {err}"),
+        }
+    }
+
+    fn bench_show_more(&self) {
+        let mut index = 0;
+        while let Some(row) = self.new_list.row_at_index(index) {
+            if row.widget_name() == "show-more" {
+                row.activate();
+                return;
+            }
+            index += 1;
+        }
+        let open = self.show_page.borrow();
+        if let Some(page) = open.as_ref() {
+            let mut index = 0;
+            while let Some(row) = page.list.row_at_index(index) {
+                if row.widget_name() == "show-more" {
+                    row.activate();
+                    return;
+                }
+                index += 1;
+            }
+        }
+        eprintln!("trace: show-more absent");
+    }
+
+    fn bench_open_episode(&self) {
+        let id = self
+            .store
+            .largest_show_id()
+            .ok()
+            .flatten()
+            .and_then(|show| self.store.newest_episode_id(show).ok().flatten());
+        if let Some(id) = id {
+            self.open_episode(id);
+        } else {
+            eprintln!("lytt: bench: no episode to open");
+        }
+    }
+
+    fn bench_press_play(&self) {
+        let id = self
+            .store
+            .largest_show_id()
+            .ok()
+            .flatten()
+            .and_then(|show| self.store.newest_episode_id(show).ok().flatten());
+        if let Some(id) = id {
+            self.play_id(id, false, true);
+        }
+    }
+
+    fn bench_search_results(&self) {
+        let hits = (0..30)
+            .map(|index| ItunesHit {
+                name: format!("Bench podcast {index} with a reasonably long name"),
+                author: format!("Bench author {index}"),
+                feed_url: format!("https://example.com/bench{index}.xml"),
+                artwork: String::new(),
+            })
+            .collect();
+        self.show_hits(hits);
+    }
+
+    fn bench_request_cover(&self) {
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/demo/harbour.png");
+        let uri = model::file_uri(&path);
+        self.art.request(
+            &self.bar_cover,
+            &self.bar_fallback,
+            Some(&uri),
+            art::THUMB_PX,
+        );
+    }
+
+    /// Wait until the cover worker has applied (or give up), then quit.
+    fn bench_finish_cover(&self, tries: u8) {
+        self.drain_art();
+        if tries < 40 && !self.art.is_idle() {
+            let this = self.rc();
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                this.bench_finish_cover(tries + 1);
+            });
+            return;
+        }
+        let this = self.rc();
+        glib::timeout_add_local_once(Duration::from_millis(80), move || {
+            this.app.quit();
+        });
     }
 
     fn flush_deferred_art(&self) {
@@ -1121,6 +1335,15 @@ impl Window {
     }
 
     fn show_view(&self, name: &str) {
+        let root = !self.in_show_view.replace(true);
+        let _trace = if root && self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(
+                &self.win,
+                view_trace_label(name),
+            ))
+        } else {
+            None
+        };
         if self.stack.visible_child_name().as_deref() != Some(name) {
             self.stack.set_visible_child_name(name);
         }
@@ -1142,6 +1365,9 @@ impl Window {
         }
         self.split.set_show_content(true);
         self.ensure_view(name);
+        if root {
+            self.in_show_view.set(false);
+        }
     }
 
     fn view_bit(name: &str) -> Option<u8> {
@@ -1209,6 +1435,7 @@ impl Window {
         list.connect_row_activated(move |_, row| {
             let name = row.widget_name();
             if name == "show-more" {
+                let _trace = crate::interact::FrameTrace::start(&this.win, "show-more");
                 this.new_limit
                     .set(this.new_limit.get().saturating_add(NEW_LIST_PAGE));
                 this.fill_new();
@@ -1516,6 +1743,14 @@ impl Window {
     }
 
     fn open_episode(&self, id: i64) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(
+                &self.win,
+                "open-episode",
+            ))
+        } else {
+            None
+        };
         let Ok(Some(episode)) = self.store.episode(id) else {
             return;
         };
@@ -1548,9 +1783,19 @@ impl Window {
             .child(&toolbar)
             .build();
         let this = self.rc();
+        let trace_win = self.win.clone();
         page.connect_hidden(move |hidden| {
+            let leaving = hidden.parent().is_none();
+            let _trace = if leaving {
+                Some(crate::interact::FrameTrace::start(
+                    &trace_win,
+                    "back-episode",
+                ))
+            } else {
+                None
+            };
             let mut open = this.details.borrow_mut();
-            if open.as_ref().map(|d| &d.page) == Some(hidden) && hidden.parent().is_none() {
+            if open.as_ref().map(|d| &d.page) == Some(hidden) && leaving {
                 *open = None;
             }
         });
@@ -1788,6 +2033,11 @@ impl Window {
     }
 
     fn play_id(&self, id: i64, from_queue: bool, autoplay: bool) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(&self.win, "play"))
+        } else {
+            None
+        };
         let Ok(Some(episode)) = self.store.episode(id) else {
             return;
         };
@@ -1871,6 +2121,11 @@ impl Window {
     }
 
     fn toggle_play(&self) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(&self.win, "play"))
+        } else {
+            None
+        };
         if self.play.borrow().episode.is_none() {
             self.toast("Choose an episode first");
             return;
@@ -2546,6 +2801,11 @@ impl Window {
     }
 
     fn open_show(&self, id: i64) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(&self.win, "open-show"))
+        } else {
+            None
+        };
         let Ok(shows) = self.store.shows() else {
             return;
         };
@@ -2592,9 +2852,16 @@ impl Window {
         let this = self.rc();
         refresh.connect_clicked(move |_| this.refresh_show_id(show_id));
         let this = self.rc();
+        let trace_win = self.win.clone();
         page.connect_hidden(move |hidden| {
+            let leaving = hidden.parent().is_none();
+            let _trace = if leaving {
+                Some(crate::interact::FrameTrace::start(&trace_win, "back-show"))
+            } else {
+                None
+            };
             let mut open = this.show_page.borrow_mut();
-            if open.as_ref().map(|p| &p.page) == Some(hidden) && hidden.parent().is_none() {
+            if open.as_ref().map(|p| &p.page) == Some(hidden) && leaving {
                 *open = None;
             }
         });
@@ -2609,6 +2876,7 @@ impl Window {
         let this = self.rc();
         list_for_more.connect_row_activated(move |_, row| {
             if row.widget_name() == "show-more" {
+                let _trace = crate::interact::FrameTrace::start(&this.win, "show-more");
                 if let Some(page) = this.show_page.borrow().as_ref() {
                     page.limit
                         .set(page.limit.get().saturating_add(NEW_LIST_PAGE as usize));
@@ -2699,6 +2967,11 @@ impl Window {
     }
 
     fn open_now_playing(&self) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(&self.win, "now-playing"))
+        } else {
+            None
+        };
         self.ensure_now_playing();
         let Some(page) = self.np_page.borrow().clone() else {
             return;
@@ -3257,6 +3530,14 @@ impl Window {
     }
 
     fn show_hits(&self, hits: Vec<ItunesHit>) {
+        let _trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(
+                &self.win,
+                "search-results",
+            ))
+        } else {
+            None
+        };
         self.ensure_subscribe();
         let Some(results) = self.search_results.borrow().clone() else {
             return;
@@ -3487,10 +3768,20 @@ impl Window {
     }
 
     fn drain_art(&self) {
+        let trace = if self.first_frame_seen.get() {
+            Some(crate::interact::FrameTrace::start(&self.win, "cover-apply"))
+        } else {
+            None
+        };
         let loaded_any = {
             let batch = self.art.poll();
             let any = !batch.is_empty();
             self.apply_loaded_art(batch);
+            if !any {
+                if let Some(trace) = trace {
+                    trace.cancel();
+                }
+            }
             any
         };
         if loaded_any {
@@ -4228,6 +4519,17 @@ fn episode_list() -> gtk::ListBox {
     list.set_selection_mode(gtk::SelectionMode::None);
     list.set_valign(gtk::Align::Start);
     list
+}
+
+fn view_trace_label(name: &str) -> &'static str {
+    match name {
+        "continue" => "view-continue",
+        "queue" => "view-queue",
+        "new" => "view-new",
+        "shows" => "view-shows",
+        "downloads" => "view-downloads",
+        _ => "view-other",
+    }
 }
 
 fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
