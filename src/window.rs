@@ -717,8 +717,18 @@ impl Window {
         self.load_episode(episode, from_queue, autoplay);
     }
 
-    fn load_episode(&self, episode: Episode, from_queue: bool, autoplay: bool) {
+    fn load_episode(&self, mut episode: Episode, from_queue: bool, autoplay: bool) {
         let speed = self.play.borrow().speed;
+        // A played or finished episode starts again from 0 instead of ending
+        // at once.
+        let start =
+            playback::resume_position(episode.position_ms, episode.duration_ms, episode.played);
+        if start != episode.position_ms {
+            episode.position_ms = start;
+            let _ = self
+                .store
+                .save_position(episode.id, start, from_queue, speed);
+        }
         {
             let mut play = self.play.borrow_mut();
             play.episode = Some(episode.clone());
@@ -790,6 +800,18 @@ impl Window {
         if self.player.is_playing() {
             self.user_pause();
         } else if self.player.has_media() {
+            let position = self.current_position();
+            let duration = self
+                .play
+                .borrow()
+                .episode
+                .as_ref()
+                .and_then(|e| e.duration_ms);
+            if position > 0 && playback::resume_position(position, duration, false) == 0 {
+                // Paused at the end (for example after the last episode
+                // finished): start over instead of ending at once.
+                self.seek_to(0);
+            }
             self.player.play();
             if let Some(episode) = self.play.borrow().episode.clone() {
                 let from_queue = self.play.borrow().from_queue;

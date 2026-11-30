@@ -69,6 +69,21 @@ pub fn should_mark_played(position_ms: i64, duration_ms: Option<i64>) -> bool {
     at_fraction || at_tail
 }
 
+/// Where to start an episode that is being loaded. A played episode, or one
+/// whose saved position is already in the played zone near the end, starts
+/// again from 0 instead of ending at once.
+pub fn resume_position(position_ms: i64, duration_ms: Option<i64>, played: bool) -> i64 {
+    if played || should_mark_played(position_ms, duration_ms) {
+        return 0;
+    }
+    if let Some(duration) = duration_ms {
+        if duration > 0 && position_ms >= duration {
+            return 0;
+        }
+    }
+    position_ms.max(0)
+}
+
 /// How long the app stays alive paused with its window hidden, so the lock
 /// screen, the car or a headset can still resume it.
 pub const HIDDEN_PAUSED_EXIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -236,6 +251,25 @@ mod tests {
         assert_eq!(clamp_speed(1.25), 1.25);
         assert_eq!(clamp_speed(4.0), 2.0);
         assert_eq!(clamp_speed(f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn finished_or_played_episode_starts_from_zero() {
+        let hour = Some(3_600_000);
+        // Played flag wins even mid-episode.
+        assert_eq!(resume_position(600_000, hour, true), 0);
+        // Saved in the last 30 s.
+        assert_eq!(resume_position(3_590_000, hour, false), 0);
+        // Past 95 %.
+        assert_eq!(resume_position(3_430_000, hour, false), 0);
+        // At or past the end.
+        assert_eq!(resume_position(3_600_000, hour, false), 0);
+        assert_eq!(resume_position(9_999_999, Some(60_000), false), 0);
+        // Ordinary resume keeps the position.
+        assert_eq!(resume_position(600_000, hour, false), 600_000);
+        // Unknown duration keeps it too.
+        assert_eq!(resume_position(600_000, None, false), 600_000);
+        assert_eq!(resume_position(-5, None, false), 0);
     }
 
     #[test]
