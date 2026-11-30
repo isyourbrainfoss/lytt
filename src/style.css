@@ -1,0 +1,96 @@
+/* Podcast GTK application styles. GTK 4.12 / libadwaita 1.5.
+   No color-mix(), no :root variables, no .dimmed (use .dim-label). */
+
+.cover-tile {
+  background-color: alpha(@accent_bg_color, 0.15);
+  border-radius: 8px;
+}
+
+.cover-card {
+  border-radius: 12px;
+  box-shadow: 0 8px 24px alpha(black, 0.22);
+}
+
+.cover-card .cover-tile {
+  border-radius: 12px;
+}
+
+.playing-mark {
+  border-radius: 999px;
+  background-color: transparent;
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+
+list.boxed-list > row.episode-playing {
+  background-color: alpha(@accent_bg_color, 0.08);
+}
+
+list.boxed-list > row.episode-playing .playing-mark {
+  background-color: @accent_bg_color;
+}
+
+.player-bar {
+  background-color: @headerbar_bg_color;
+}
+
+scale.player-progress {
+  margin: 0;
+  padding: 0;
+  min-height: 12px;
+}
+
+scale.player-progress trough {
+  min-height: 3px;
+  margin: 0;
+  padding: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background-clip: padding-box;
+}
+
+scale.player-progress:hover trough {
+  min-height: 8px;
+}
+
+scale.player-progress trough highlight {
+  border-radius: 0;
+  min-height: 3px;
+}
+
+scale.player-progress:hover trough highlight {
+  min-height: 8px;
+}
+
+scale.player-progress slider {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+
+button.np-play {
+  -gtk-icon-size: 32px;
+  padding: 8px 22px;
+}
+
+.np-toolbar,
+.np-toolbar headerbar,
+.np-scroll,
+.np-scroll > viewport,
+.np-scroll viewport,
+.np-sheet-wrap {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+list.boxed-list.np-sheet {
+  background-color: alpha(@card_bg_color, 0.6);
+}
+
+picture.np-blur {
+  background-color: transparent;
+}

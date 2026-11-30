@@ -17,7 +17,7 @@ status=0
 shot() {
   PODCAST_GTK_SIZE="$1" PODCAST_GTK_CAPTURE_VIEW="$2" PODCAST_GTK_COLOR_SCHEME="$3" \
     PODCAST_GTK_CAPTURE="screenshots/$4-$2-$3.png" \
-    timeout 25 target/debug/podcast-gtk || { echo "FAILED: $4-$2-$3" >&2; status=1; }
+    timeout 40 target/debug/podcast-gtk || { echo "FAILED: $4-$2-$3" >&2; status=1; }
 }
 views="continue queue new shows downloads now-playing"
 for scheme in light dark; do

@@ -4,6 +4,7 @@
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+use podcast_gtk::art;
 use podcast_gtk::chapters;
 use podcast_gtk::inhibit::Inhibit;
 use podcast_gtk::model::{self, Episode, ItunesHit, Show};
@@ -108,6 +109,23 @@ pub struct Window {
     np_speed: gtk::Button,
     np_sleep: gtk::Button,
     np_chapters: gtk::ListBox,
+    np_chapters_label: gtk::Label,
+    bar_cover: gtk::Picture,
+    bar_fallback: gtk::Image,
+    bar_scale: gtk::Scale,
+    bar_open: gtk::Button,
+    np_cover: gtk::Picture,
+    np_fallback: gtk::Image,
+    np_blur_a: gtk::Picture,
+    np_blur_b: gtk::Picture,
+    np_overlay: gtk::Overlay,
+    art: crate::covers::ArtBoard,
+    bound_art: RefCell<Option<String>>,
+    large_art: RefCell<Option<(String, gtk::gdk::Texture)>>,
+    blur_key: RefCell<Option<(i32, i32, bool, String)>>,
+    blur_on_b: Cell<bool>,
+    blur_gen: Cell<u64>,
+    blur_anim: RefCell<Option<adw::TimedAnimation>>,
     search_results: gtk::ListBox,
     subscribe_dialog: adw::Dialog,
     store: Store,
@@ -128,6 +146,12 @@ impl Window {
         let capture = std::env::var_os("PODCAST_GTK_CAPTURE").is_some();
         let (width, height) = parse_size(960, 640);
         apply_scheme();
+        crate::covers::install_css();
+        if capture {
+            if let Some(settings) = gtk::Settings::default() {
+                settings.set_gtk_enable_animations(false);
+            }
+        }
         let player = match Player::new(if capture {
             SinkPref::Fake
         } else {
@@ -220,8 +244,7 @@ impl Window {
         let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
         shell.append(&split);
         split.set_vexpand(true);
-        shell.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        shell.append(&bar.row);
+        shell.append(&bar.root);
         toast.set_child(Some(&shell));
 
         let win = adw::ApplicationWindow::builder()
@@ -231,6 +254,7 @@ impl Window {
             .default_height(height)
             .content(&toast)
             .build();
+        win.set_size_request(360, 294);
         let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
             600.0,
@@ -289,6 +313,23 @@ impl Window {
             np_speed: np.speed,
             np_sleep: np.sleep,
             np_chapters: np.chapters,
+            np_chapters_label: np.chapters_label,
+            bar_cover: bar.cover,
+            bar_fallback: bar.fallback,
+            bar_scale: bar.scale,
+            bar_open: bar.open,
+            np_cover: np.cover,
+            np_fallback: np.fallback,
+            np_blur_a: np.blur_a,
+            np_blur_b: np.blur_b,
+            np_overlay: np.overlay,
+            art: crate::covers::ArtBoard::new(),
+            bound_art: RefCell::new(None),
+            large_art: RefCell::new(None),
+            blur_key: RefCell::new(None),
+            blur_on_b: Cell::new(false),
+            blur_gen: Cell::new(0),
+            blur_anim: RefCell::new(None),
             search_results,
             subscribe_dialog,
             store,
@@ -330,6 +371,16 @@ impl Window {
         glib::timeout_add_local(Duration::from_millis(500), move || {
             tick.on_tick();
             glib::ControlFlow::Continue
+        });
+        let art_tick = this.clone();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            art_tick.drain_art();
+            glib::ControlFlow::Continue
+        });
+        let theme = this.clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| {
+            *theme.blur_key.borrow_mut() = None;
+            theme.maybe_render_blur();
         });
         this
     }
@@ -400,17 +451,17 @@ impl Window {
             .connect_clicked(move |_| this.skip(this.store.skip_forward_ms()));
 
         let this = self.rc();
-        let title_btn = self
-            .bar_title
-            .parent()
-            .and_then(|w| w.parent())
-            .and_downcast::<gtk::Button>();
-        if let Some(title_btn) = title_btn {
-            title_btn.connect_clicked(move |_| this.open_now_playing());
-        }
+        self.bar_open
+            .connect_clicked(move |_| this.open_now_playing());
 
         let this = self.rc();
         self.np_scale.connect_change_value(move |_, _, value| {
+            this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
+            this.seek_to(value as i64);
+            glib::Propagation::Proceed
+        });
+        let this = self.rc();
+        self.bar_scale.connect_change_value(move |_, _, value| {
             this.play.borrow_mut().scrub_until = Instant::now() + Duration::from_millis(400);
             this.seek_to(value as i64);
             glib::Propagation::Proceed
@@ -427,7 +478,7 @@ impl Window {
         self.search_results.connect_row_activated(move |_, row| {
             let index = row.index() as usize;
             if let Some(hit) = this.hits.borrow().get(index).cloned() {
-                this.subscribe_feed(&hit.feed_url, &hit.name);
+                this.subscribe_feed(&hit.feed_url, &hit.name, &hit.artwork);
             }
         });
 
@@ -559,7 +610,7 @@ impl Window {
         let shows = self.store.shows().unwrap_or_default();
         clear(&self.shows_list);
         for show in &shows {
-            self.shows_list.append(&show_row(show));
+            self.shows_list.append(&self.show_row(show));
         }
         set_empty(&self.shows_list, shows.is_empty());
     }
@@ -567,11 +618,25 @@ impl Window {
     fn episode_row(&self, episode: &Episode, kind: RowKind) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(&episode.id.to_string());
-        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let playing = self.play.borrow().episode.as_ref().map(|item| item.id) == Some(episode.id);
+        if playing {
+            row.add_css_class("episode-playing");
+        }
+        let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         outer.set_margin_top(6);
         outer.set_margin_bottom(6);
-        outer.set_margin_start(12);
+        outer.set_margin_start(8);
         outer.set_margin_end(6);
+        let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        mark.add_css_class("playing-mark");
+        mark.set_size_request(4, 24);
+        mark.set_valign(gtk::Align::Center);
+        outer.append(&mark);
+        let cover = crate::covers::thumb_cover();
+        let url = art::choose_art_url(&episode.image_url, &episode.show_image_url);
+        self.art
+            .request(&cover.picture, &cover.placeholder, url, art::THUMB_PX);
+        outer.append(&cover.root);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
@@ -619,7 +684,7 @@ impl Window {
             }
             RowKind::Library => {
                 let add = icon_button("list-add-symbolic", "Add to queue");
-                let next = icon_button("go-next-symbolic", "Play next");
+                let next = icon_button("media-playlist-consecutive-symbolic", "Play next");
                 let download = icon_button("folder-download-symbolic", "Download");
                 let this = self.rc();
                 add.connect_clicked(move |_| this.queue_add(id, false));
@@ -707,6 +772,7 @@ impl Window {
             self.play.borrow_mut().shown_position = episode.position_ms;
             self.refresh_chrome();
             self.fill_chapters();
+            self.reload_lists();
         }
     }
 
@@ -966,6 +1032,8 @@ impl Window {
     }
 
     fn refresh_all(&self) {
+        self.art.clear_failures();
+        *self.bound_art.borrow_mut() = None;
         let shows = self.store.shows().unwrap_or_default();
         if shows.is_empty() {
             self.toast("No shows to refresh");
@@ -995,7 +1063,7 @@ impl Window {
         });
     }
 
-    fn subscribe_feed(&self, url: &str, title: &str) {
+    fn subscribe_feed(&self, url: &str, title: &str, image: &str) {
         let url = url.trim();
         if url.is_empty() {
             self.toast("Enter a feed URL");
@@ -1005,7 +1073,7 @@ impl Window {
             self.toast("Feed URL must start with http:// or https://");
             return;
         }
-        match self.store.subscribe(url, title) {
+        match self.store.subscribe_with_art(url, title, image) {
             Ok(id) => {
                 self.toast("Subscribed. Fetching episodes…");
                 self.refresh_show(id, url.to_string(), title.to_string());
@@ -1076,15 +1144,18 @@ impl Window {
             self.nav.push(&self.np_page);
         }
         self.fill_chapters();
+        self.maybe_render_blur();
     }
 
     fn fill_chapters(&self) {
         clear(&self.np_chapters);
         let Some(episode) = self.play.borrow().episode.clone() else {
+            self.np_chapters_label.set_visible(false);
+            self.np_chapters.set_visible(false);
             return;
         };
         let chapters = self.store.chapters(episode.id).unwrap_or_default();
-        for chapter in chapters {
+        for chapter in &chapters {
             let row = gtk::ListBoxRow::new();
             let label = gtk::Label::new(Some(&format!(
                 "{}  {}",
@@ -1100,6 +1171,9 @@ impl Window {
             row.set_widget_name(&chapter.start_ms.to_string());
             self.np_chapters.append(&row);
         }
+        let has = !chapters.is_empty();
+        self.np_chapters_label.set_visible(has);
+        self.np_chapters.set_visible(has);
     }
 
     fn attach_local_chapters(&self, episode: &Episode) {
@@ -1203,7 +1277,7 @@ impl Window {
         let dialog = adw::Dialog::new();
         dialog.set_title("Preferences");
         dialog.set_content_width(380);
-        dialog.set_content_height(280);
+        dialog.set_content_height(420);
         let header = adw::HeaderBar::new();
         let page = adw::PreferencesPage::new();
         let group = adw::PreferencesGroup::new();
@@ -1219,6 +1293,34 @@ impl Window {
         group.add(&back.row);
         group.add(&forward.row);
         page.add(&group);
+        let look = adw::PreferencesGroup::new();
+        look.set_title("Appearance");
+        let blur = adw::SwitchRow::new();
+        blur.set_title("Blurred background");
+        let blur_forced = std::env::var_os("PODCAST_GTK_NO_BLUR").is_some();
+        if blur_forced {
+            blur.set_subtitle("Turned off by PODCAST_GTK_NO_BLUR");
+            blur.set_active(false);
+            blur.set_sensitive(false);
+        } else {
+            blur.set_subtitle("A soft cover behind Now playing");
+            blur.set_active(self.store.blur_enabled());
+        }
+        let this = self.rc();
+        blur.connect_active_notify(move |row| {
+            if std::env::var_os("PODCAST_GTK_NO_BLUR").is_some() {
+                return;
+            }
+            let _ = this.store.set_blur_enabled(row.is_active());
+            *this.blur_key.borrow_mut() = None;
+            if row.is_active() {
+                this.maybe_render_blur();
+            } else {
+                this.clear_blur();
+            }
+        });
+        look.add(&blur);
+        page.add(&look);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&page));
@@ -1364,7 +1466,7 @@ impl Window {
             .developer_name("Isyour Brainfoss")
             .version(env!("CARGO_PKG_VERSION"))
             .license_type(gtk::License::Gpl30)
-            .comments("Remembers the episode and the position, and keeps a listening queue.")
+            .comments("Remembers the episode and the position, and keeps a listening queue. The blurred Now playing backdrop is inspired by Gelly.")
             .website("https://github.com/isyourbrainfoss/podcast-gtk")
             .issue_url("https://github.com/isyourbrainfoss/podcast-gtk/issues")
             .copyright("© 2026 Isyour Brainfoss")
@@ -1416,9 +1518,12 @@ impl Window {
             let upper = duration.unwrap_or(position.max(1)).max(position).max(1) as f64;
             self.np_scale.set_range(0.0, upper);
             self.np_scale.set_value(position as f64);
+            self.bar_scale.set_range(0.0, upper);
+            self.bar_scale.set_value(position as f64);
         }
         self.np_speed
             .set_label(&speed_label(self.play.borrow().speed));
+        self.refresh_art();
     }
 
     fn publish_mpris(&self, seeked: bool) {
@@ -1566,7 +1671,9 @@ impl Window {
             }
         }
         if reload {
+            *self.bound_art.borrow_mut() = None;
             self.reload_lists();
+            self.refresh_art();
         }
     }
 
@@ -1577,11 +1684,23 @@ impl Window {
         }
         for hit in &hits {
             let row = gtk::ListBoxRow::new();
-            let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            box_.set_margin_top(8);
-            box_.set_margin_bottom(8);
-            box_.set_margin_start(12);
+            let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            box_.set_margin_top(6);
+            box_.set_margin_bottom(6);
+            box_.set_margin_start(8);
             box_.set_margin_end(12);
+            let cover = crate::covers::thumb_cover();
+            let artwork = if hit.artwork.trim().is_empty() {
+                None
+            } else {
+                Some(hit.artwork.as_str())
+            };
+            self.art
+                .request(&cover.picture, &cover.placeholder, artwork, art::THUMB_PX);
+            box_.append(&cover.root);
+            let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            text.set_hexpand(true);
+            text.set_valign(gtk::Align::Center);
             let title = gtk::Label::new(Some(&hit.name));
             title.set_halign(gtk::Align::Start);
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1589,8 +1708,10 @@ impl Window {
             author.add_css_class("dim-label");
             author.add_css_class("caption");
             author.set_halign(gtk::Align::Start);
-            box_.append(&title);
-            box_.append(&author);
+            author.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            text.append(&title);
+            text.append(&author);
+            box_.append(&text);
             row.set_child(Some(&box_));
             self.search_results.append(&row);
         }
@@ -1609,7 +1730,7 @@ impl Window {
         }
         let view = std::env::var("PODCAST_GTK_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
         let this = self.rc();
-        glib::timeout_add_local_once(Duration::from_millis(700), move || {
+        glib::timeout_add_local_once(Duration::from_millis(300), move || {
             if view == "now-playing" {
                 this.show_view("continue");
                 this.open_now_playing();
@@ -1624,11 +1745,48 @@ impl Window {
                     index += 1;
                 }
             }
-            let this = this.clone();
-            glib::timeout_add_local_once(Duration::from_millis(400), move || {
-                this.capture_resize(width, height, 0);
-            });
+            this.capture_resize(width, height, 0);
         });
+    }
+
+    fn capture_ready(&self) -> bool {
+        if !self.art.is_idle() {
+            return false;
+        }
+        let view = std::env::var("PODCAST_GTK_CAPTURE_VIEW").unwrap_or_else(|_| "continue".into());
+        if view != "now-playing" || !self.store.blur_enabled() {
+            return true;
+        }
+        let Some(url) = self.current_art_url() else {
+            return true;
+        };
+        let have = self
+            .large_art
+            .borrow()
+            .as_ref()
+            .is_some_and(|(loaded, _)| loaded == &url);
+        if !have {
+            return true;
+        }
+        let width = self.np_overlay.width();
+        let height = self.np_overlay.height();
+        if width < 2 || height < 2 {
+            return false;
+        }
+        let dark = adw::StyleManager::default().is_dark();
+        self.blur_key.borrow().as_ref() == Some(&(width, height, dark, url))
+    }
+
+    fn capture_wait(&self, tries: u8) {
+        self.drain_art();
+        if tries < 80 && !self.capture_ready() {
+            let this = self.rc();
+            glib::timeout_add_local_once(Duration::from_millis(100), move || {
+                this.capture_wait(tries + 1);
+            });
+            return;
+        }
+        self.capture_shot();
     }
 
     fn capture_resize(&self, width: i32, height: i32, tries: u8) {
@@ -1646,6 +1804,10 @@ impl Window {
             });
             return;
         }
+        self.capture_wait(0);
+    }
+
+    fn capture_shot(&self) {
         let this = self.rc();
         glib::timeout_add_local_once(Duration::from_millis(250), move || {
             let paint = gtk::WidgetPaintable::new(Some(&this.win));
@@ -1688,33 +1850,236 @@ impl Window {
             this.win.close();
         });
     }
+
+    fn current_art_url(&self) -> Option<String> {
+        let episode = self.play.borrow().episode.clone()?;
+        art::choose_art_url(&episode.image_url, &episode.show_image_url).map(str::to_string)
+    }
+
+    fn refresh_art(&self) {
+        let url = self.current_art_url();
+        if self.bound_art.borrow().as_deref() == url.as_deref() {
+            self.maybe_render_blur();
+            return;
+        }
+        *self.bound_art.borrow_mut() = url.clone();
+        let previous = self
+            .large_art
+            .borrow()
+            .as_ref()
+            .map(|(loaded, _)| loaded.clone());
+        if previous.as_deref() != url.as_deref() {
+            *self.large_art.borrow_mut() = None;
+            *self.blur_key.borrow_mut() = None;
+        }
+        let large = self.art.request(
+            &self.np_cover,
+            &self.np_fallback,
+            url.as_deref(),
+            art::LARGE_PX,
+        );
+        let _thumb = self.art.request(
+            &self.bar_cover,
+            &self.bar_fallback,
+            url.as_deref(),
+            art::THUMB_PX,
+        );
+        if let (Some(url), Some(texture)) = (url.clone(), large) {
+            *self.large_art.borrow_mut() = Some((url, texture));
+        }
+        if self.current_art_url().is_none() {
+            self.clear_blur();
+        }
+        self.maybe_render_blur();
+    }
+
+    fn drain_art(&self) {
+        for loaded in self.art.poll() {
+            if loaded.edge != art::LARGE_PX {
+                continue;
+            }
+            if self.current_art_url().as_deref() == Some(loaded.url.as_str()) {
+                *self.large_art.borrow_mut() = Some((loaded.url, loaded.texture));
+                *self.blur_key.borrow_mut() = None;
+            }
+        }
+        self.maybe_render_blur();
+    }
+
+    fn maybe_render_blur(&self) {
+        if !self.store.blur_enabled() {
+            if self.blur_key.borrow().is_some()
+                || self.np_blur_a.paintable().is_some()
+                || self.np_blur_b.paintable().is_some()
+            {
+                self.clear_blur();
+            }
+            return;
+        }
+        let Some(url) = self.current_art_url() else {
+            if self.np_blur_a.paintable().is_some() || self.np_blur_b.paintable().is_some() {
+                self.clear_blur();
+            }
+            return;
+        };
+        let Some(texture) = self
+            .large_art
+            .borrow()
+            .as_ref()
+            .filter(|(loaded, _)| loaded == &url)
+            .map(|(_, texture)| texture.clone())
+        else {
+            return;
+        };
+        let width = self.np_overlay.width();
+        let height = self.np_overlay.height();
+        if width < 2 || height < 2 {
+            return;
+        }
+        let dark = adw::StyleManager::default().is_dark();
+        let key = (width, height, dark, url);
+        if self.blur_key.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        let opacity = if dark { 0.22 } else { 0.30 };
+        let Some(blurred) = crate::covers::render_blur(&self.win, &texture, width, height, opacity)
+        else {
+            return;
+        };
+        *self.blur_key.borrow_mut() = Some(key);
+        self.crossfade_blur(&blurred);
+    }
+
+    fn clear_blur(&self) {
+        self.blur_gen.set(self.blur_gen.get().wrapping_add(1));
+        if let Some(anim) = self.blur_anim.borrow_mut().take() {
+            anim.pause();
+        }
+        self.np_blur_a.set_paintable(None::<&gtk::gdk::Texture>);
+        self.np_blur_b.set_paintable(None::<&gtk::gdk::Texture>);
+        self.np_blur_a.set_opacity(0.0);
+        self.np_blur_b.set_opacity(0.0);
+        *self.blur_key.borrow_mut() = None;
+    }
+
+    fn crossfade_blur(&self, texture: &gtk::gdk::Texture) {
+        self.blur_gen.set(self.blur_gen.get().wrapping_add(1));
+        let generation = self.blur_gen.get();
+        if let Some(anim) = self.blur_anim.borrow_mut().take() {
+            anim.pause();
+        }
+        let use_b = !self.blur_on_b.get();
+        let (incoming, outgoing) = if use_b {
+            (&self.np_blur_b, &self.np_blur_a)
+        } else {
+            (&self.np_blur_a, &self.np_blur_b)
+        };
+        incoming.set_paintable(Some(texture));
+        let animate = gtk::Settings::default()
+            .is_some_and(|settings| settings.is_gtk_enable_animations())
+            && outgoing.paintable().is_some();
+        if !animate {
+            incoming.set_opacity(1.0);
+            outgoing.set_opacity(0.0);
+            outgoing.set_paintable(None::<&gtk::gdk::Texture>);
+            self.blur_on_b.set(use_b);
+            return;
+        }
+        incoming.set_opacity(0.0);
+        let inc = incoming.clone();
+        let out = outgoing.clone();
+        let weak = Rc::downgrade(&self.rc());
+        let target = adw::CallbackAnimationTarget::new(move |value| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if window.blur_gen.get() != generation {
+                return;
+            }
+            inc.set_opacity(value);
+            out.set_opacity(1.0 - value);
+        });
+        let anim = adw::TimedAnimation::new(&self.np_overlay, 0.0, 1.0, 500, target);
+        anim.set_easing(adw::Easing::EaseOutCubic);
+        let weak_done = Rc::downgrade(&self.rc());
+        let out_done = outgoing.clone();
+        anim.connect_done(move |_| {
+            let Some(window) = weak_done.upgrade() else {
+                return;
+            };
+            if window.blur_gen.get() != generation {
+                return;
+            }
+            out_done.set_opacity(0.0);
+            out_done.set_paintable(None::<&gtk::gdk::Texture>);
+        });
+        self.blur_on_b.set(use_b);
+        anim.play();
+        *self.blur_anim.borrow_mut() = Some(anim);
+    }
+
+    fn show_row(&self, show: &Show) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::new();
+        row.set_widget_name(&format!("s{}", show.id));
+        let box_ = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        box_.set_margin_top(6);
+        box_.set_margin_bottom(6);
+        box_.set_margin_start(8);
+        box_.set_margin_end(12);
+        let cover = crate::covers::thumb_cover();
+        let url = if show.image_url.trim().is_empty() {
+            None
+        } else {
+            Some(show.image_url.as_str())
+        };
+        self.art
+            .request(&cover.picture, &cover.placeholder, url, art::THUMB_PX);
+        box_.append(&cover.root);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        let title = gtk::Label::new(Some(&show.title));
+        title.set_halign(gtk::Align::Start);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let author = gtk::Label::new(Some(if show.author.is_empty() {
+            show.feed_url.as_str()
+        } else {
+            show.author.as_str()
+        }));
+        author.add_css_class("dim-label");
+        author.add_css_class("caption");
+        author.set_halign(gtk::Align::Start);
+        author.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&title);
+        text.append(&author);
+        box_.append(&text);
+        row.set_child(Some(&box_));
+        row
+    }
 }
 
 struct Bar {
-    row: gtk::Box,
+    root: gtk::Overlay,
     title: gtk::Label,
     subtitle: gtk::Label,
     play: gtk::Button,
     back: gtk::Button,
     forward: gtk::Button,
     position: gtk::Label,
+    open: gtk::Button,
+    scale: gtk::Scale,
+    cover: gtk::Picture,
+    fallback: gtk::Image,
 }
 
 fn player_bar() -> Bar {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.set_margin_top(6);
+    row.set_margin_top(8);
     row.set_margin_bottom(6);
     row.set_margin_start(8);
     row.set_margin_end(8);
-    let back = gtk::Button::with_label("−10");
-    back.set_tooltip_text(Some("Skip back 10 seconds"));
-    back.add_css_class("flat");
-    let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    play.set_tooltip_text(Some("Play"));
-    play.add_css_class("circular");
-    let forward = gtk::Button::with_label("+30");
-    forward.set_tooltip_text(Some("Skip forward 30 seconds"));
-    forward.add_css_class("flat");
+    let cover = crate::covers::bar_cover();
+    cover.root.set_margin_top(2);
     let text_btn = gtk::Button::new();
     text_btn.add_css_class("flat");
     text_btn.set_hexpand(true);
@@ -1732,22 +2097,48 @@ fn player_bar() -> Bar {
     text.append(&title);
     text.append(&subtitle);
     text_btn.set_child(Some(&text));
+    let back = gtk::Button::with_label("−10");
+    back.set_tooltip_text(Some("Skip back 10 seconds"));
+    back.add_css_class("flat");
+    let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
+    play.set_tooltip_text(Some("Play"));
+    play.add_css_class("circular");
+    let forward = gtk::Button::with_label("+30");
+    forward.set_tooltip_text(Some("Skip forward 30 seconds"));
+    forward.add_css_class("flat");
     let position = gtk::Label::new(Some("0:00"));
+    position.add_css_class("numeric");
     position.add_css_class("caption");
     position.add_css_class("dim-label");
+    row.append(&cover.root);
+    row.append(&text_btn);
     row.append(&back);
     row.append(&play);
     row.append(&forward);
-    row.append(&text_btn);
     row.append(&position);
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1000.0);
+    scale.set_draw_value(false);
+    scale.add_css_class("player-progress");
+    scale.set_hexpand(true);
+    scale.set_halign(gtk::Align::Fill);
+    scale.set_valign(gtk::Align::Start);
+    scale.set_tooltip_text(Some("Position"));
+    let root = gtk::Overlay::new();
+    root.add_css_class("player-bar");
+    root.set_child(Some(&row));
+    root.add_overlay(&scale);
     Bar {
-        row,
+        root,
         title,
         subtitle,
         play,
         back,
         forward,
         position,
+        open: text_btn,
+        scale,
+        cover: cover.picture,
+        fallback: cover.placeholder,
     }
 }
 
@@ -1763,48 +2154,72 @@ struct NowPlaying {
     speed: gtk::Button,
     sleep: gtk::Button,
     chapters: gtk::ListBox,
+    chapters_label: gtk::Label,
+    cover: gtk::Picture,
+    fallback: gtk::Image,
+    blur_a: gtk::Picture,
+    blur_b: gtk::Picture,
+    overlay: gtk::Overlay,
 }
 
 fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
+    let blur_a = crate::covers::blur_picture();
+    let blur_b = crate::covers::blur_picture();
+    let blur_layer = gtk::Overlay::new();
+    blur_layer.set_child(Some(&blur_a));
+    blur_layer.add_overlay(&blur_b);
+    blur_layer.set_hexpand(true);
+    blur_layer.set_vexpand(true);
+    let cover = crate::covers::now_cover();
     let title = gtk::Label::new(Some("Nothing playing"));
     title.add_css_class("title-2");
     title.set_wrap(true);
-    title.set_halign(gtk::Align::Start);
-    title.set_xalign(0.0);
+    title.set_justify(gtk::Justification::Center);
+    title.set_halign(gtk::Align::Center);
+    title.set_xalign(0.5);
     let show = gtk::Label::new(None);
     show.add_css_class("dim-label");
-    show.set_halign(gtk::Align::Start);
+    show.set_halign(gtk::Align::Center);
+    show.set_justify(gtk::Justification::Center);
+    show.set_wrap(true);
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1000.0);
     scale.set_draw_value(false);
     scale.set_hexpand(true);
+    scale.set_valign(gtk::Align::Center);
     let position = gtk::Label::new(Some("0:00"));
+    position.add_css_class("numeric");
     position.add_css_class("caption");
     let duration = gtk::Label::new(Some("–"));
+    duration.add_css_class("numeric");
     duration.add_css_class("caption");
-    let times = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let times = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     times.append(&position);
-    let spacer = gtk::Label::new(None);
-    spacer.set_hexpand(true);
-    times.append(&spacer);
+    times.append(&scale);
     times.append(&duration);
     let back = gtk::Button::with_label("−10");
-    back.add_css_class("pill");
+    back.add_css_class("circular");
+    back.set_size_request(48, 48);
     back.set_tooltip_text(Some("Skip back 10 seconds"));
     let play = gtk::Button::from_icon_name("media-playback-start-symbolic");
-    play.add_css_class("circular");
+    play.add_css_class("pill");
     play.add_css_class("suggested-action");
+    play.add_css_class("np-play");
+    play.set_tooltip_text(Some("Play"));
     let forward = gtk::Button::with_label("+30");
-    forward.add_css_class("pill");
+    forward.add_css_class("circular");
+    forward.set_size_request(48, 48);
     forward.set_tooltip_text(Some("Skip forward 30 seconds"));
-    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let controls = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     controls.set_halign(gtk::Align::Center);
     controls.set_margin_top(8);
     controls.append(&back);
     controls.append(&play);
     controls.append(&forward);
     let speed = gtk::Button::with_label("1×");
+    speed.add_css_class("flat");
     speed.set_tooltip_text(Some("Playback speed"));
     let sleep = gtk::Button::with_label("Sleep");
+    sleep.add_css_class("flat");
     sleep.set_tooltip_text(Some("Sleep timer"));
     let extras = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     extras.set_halign(gtk::Align::Center);
@@ -1814,33 +2229,47 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
     chapter_label.add_css_class("heading");
     chapter_label.set_halign(gtk::Align::Start);
     chapter_label.set_margin_top(12);
+    chapter_label.set_visible(false);
     let chapters = gtk::ListBox::new();
     chapters.add_css_class("boxed-list");
+    chapters.add_css_class("np-sheet");
     chapters.set_selection_mode(gtk::SelectionMode::None);
+    chapters.set_visible(false);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    body.set_margin_top(12);
-    body.set_margin_bottom(12);
-    body.set_margin_start(12);
-    body.set_margin_end(12);
+    body.set_margin_top(16);
+    body.set_margin_bottom(16);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+    body.append(&cover.root);
     body.append(&title);
     body.append(&show);
-    body.append(&scale);
     body.append(&times);
     body.append(&controls);
     body.append(&extras);
     body.append(&chapter_label);
     body.append(&chapters);
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(420);
+    clamp.set_child(Some(&body));
     let scroll = gtk::ScrolledWindow::new();
+    scroll.add_css_class("np-scroll");
     scroll.set_vexpand(true);
-    scroll.set_child(Some(&body));
+    scroll.set_child(Some(&clamp));
     let header = adw::HeaderBar::new();
     let toolbar = adw::ToolbarView::new();
+    toolbar.add_css_class("np-toolbar");
+    toolbar.set_top_bar_style(adw::ToolbarStyle::Flat);
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&scroll));
+    toolbar.set_hexpand(true);
+    toolbar.set_vexpand(true);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&blur_layer));
+    overlay.add_overlay(&toolbar);
     let page = adw::NavigationPage::builder()
         .title("Now playing")
         .tag("now-playing")
-        .child(&toolbar)
+        .child(&overlay)
         .build();
     (
         page,
@@ -1856,6 +2285,12 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
             speed,
             sleep,
             chapters,
+            chapters_label: chapter_label,
+            cover: cover.picture,
+            fallback: cover.placeholder,
+            blur_a,
+            blur_b,
+            overlay,
         },
     )
 }
@@ -1967,32 +2402,6 @@ fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
     stack.add_named(&status, Some("empty"));
     stack.set_visible_child_name("empty");
     stack
-}
-
-fn show_row(show: &Show) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    row.set_widget_name(&format!("s{}", show.id));
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    box_.set_margin_top(8);
-    box_.set_margin_bottom(8);
-    box_.set_margin_start(12);
-    box_.set_margin_end(12);
-    let title = gtk::Label::new(Some(&show.title));
-    title.set_halign(gtk::Align::Start);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let author = gtk::Label::new(Some(if show.author.is_empty() {
-        show.feed_url.as_str()
-    } else {
-        show.author.as_str()
-    }));
-    author.add_css_class("dim-label");
-    author.add_css_class("caption");
-    author.set_halign(gtk::Align::Start);
-    author.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    box_.append(&title);
-    box_.append(&author);
-    row.set_child(Some(&box_));
-    row
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -2152,7 +2561,7 @@ impl Window {
                     .and_downcast::<gtk::Entry>()
                     .map(|entry| entry.text().to_string())
                     .unwrap_or_default();
-                this.subscribe_feed(&url, "");
+                this.subscribe_feed(&url, "", "");
             });
         }
         if let Some(button) = find_named(&child, "itunes-go").and_downcast::<gtk::Button>() {
