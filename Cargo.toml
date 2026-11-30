@@ -22,6 +22,7 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 quick-xml = "0.37"
 ureq = "2.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"], optional = true }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"], optional = true }
 gst = { package = "gstreamer", version = "0.24", optional = true }

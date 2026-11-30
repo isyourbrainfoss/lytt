@@ -343,6 +343,18 @@ fn write_scaled_png(dest: &Path, edge: u32, bytes: &[u8]) -> Result<(), String> 
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    // Decode in-process first. In the GNOME 51 runtime gdk-pixbuf hands
+    // images to glycin's sandboxed loader processes, which failed inside
+    // the Flatpak ("Loader process exited early"). gdk-pixbuf stays as a
+    // fallback for formats the image crate is not built with.
+    if let Ok(png) = square_png_in_process(bytes, edge) {
+        let partial = parent.join(format!(".out-{}-{seq}.png", std::process::id()));
+        std::fs::write(&partial, &png).map_err(|err| err.to_string())?;
+        return std::fs::rename(&partial, dest).map_err(|err| {
+            let _ = std::fs::remove_file(&partial);
+            err.to_string()
+        });
+    }
     let tmp = parent.join(format!(".in-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
     let scaled = match square_from_file(&tmp, edge) {
@@ -362,6 +374,29 @@ fn write_scaled_png(dest: &Path, edge: u32, bytes: &[u8]) -> Result<(), String> 
         err.to_string()
     })?;
     Ok(())
+}
+
+/// Crop to a centred square and scale to the cover edge, as PNG bytes.
+pub fn square_png_in_process(bytes: &[u8], edge: u32) -> Result<Vec<u8>, String> {
+    let image = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
+    let (src_w, src_h) = (image.width(), image.height());
+    let crop = cover_crop(src_w, src_h);
+    let out = cover_output_edge(src_w, src_h, edge);
+    if crop.side == 0 || out == 0 {
+        return Err("cover image has no pixels".into());
+    }
+    let side = crop.side.min(src_w).min(src_h);
+    let x = crop.x.min(src_w.saturating_sub(side));
+    let y = crop.y.min(src_h.saturating_sub(side));
+    let mut square = image.crop_imm(x, y, side, side);
+    if side != out {
+        square = square.resize_exact(out, out, image::imageops::FilterType::Triangle);
+    }
+    let mut png = Vec::new();
+    square
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|err| err.to_string())?;
+    Ok(png)
 }
 
 #[cfg(feature = "ui")]
@@ -721,6 +756,17 @@ mod tests {
             }
         }
         !crc
+    }
+
+    #[test]
+    fn in_process_decode_crops_and_scales_a_landscape_png() {
+        let (w, h) = (8_u32, 4_u32);
+        let rgba = vec![200_u8; (w * h * 4) as usize];
+        let png = encode_rgba_png(w, h, &rgba);
+        let out = square_png_in_process(&png, 2).unwrap();
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        assert!(square_png_in_process(b"not an image", 2).is_err());
     }
 
     #[test]
