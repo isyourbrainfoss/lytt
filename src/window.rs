@@ -418,6 +418,11 @@ impl Window {
 
     fn wire(&self, refresh_btn: gtk::Button, add_btn: gtk::Button) {
         let this = self.rc();
+        let narrow = self.rc();
+        // Episode rows put their secondary actions in a menu when the split
+        // view is collapsed (phone width), so titles are not cut off.
+        self.split
+            .connect_collapsed_notify(move |_| narrow.reload_lists());
         self.sidebar.connect_row_selected(move |_, row| {
             if let Some(row) = row {
                 this.show_view(&row.widget_name());
@@ -671,45 +676,69 @@ impl Window {
         let from_queue = kind == RowKind::Queue;
         play.connect_clicked(move |_| this.play_id(id, from_queue, true));
         outer.append(&play);
+        let mut actions: Vec<RowAction<'_>> = Vec::new();
         match kind {
             RowKind::Queue => {
-                let up = icon_button("go-up-symbolic", "Move earlier");
-                let down = icon_button("go-down-symbolic", "Move later");
-                let remove = icon_button("list-remove-symbolic", "Remove from queue");
                 let this = self.rc();
-                up.connect_clicked(move |_| this.move_queue(id, -1));
+                actions.push((
+                    "go-up-symbolic",
+                    "Move earlier",
+                    Box::new(move || this.move_queue(id, -1)),
+                ));
                 let this = self.rc();
-                down.connect_clicked(move |_| this.move_queue(id, 1));
+                actions.push((
+                    "go-down-symbolic",
+                    "Move later",
+                    Box::new(move || this.move_queue(id, 1)),
+                ));
                 let this = self.rc();
-                remove.connect_clicked(move |_| {
-                    let _ = this.store.queue_remove(id);
-                    this.reload_lists();
-                });
-                outer.append(&up);
-                outer.append(&down);
-                outer.append(&remove);
+                actions.push((
+                    "list-remove-symbolic",
+                    "Remove from queue",
+                    Box::new(move || {
+                        let _ = this.store.queue_remove(id);
+                        this.reload_lists();
+                    }),
+                ));
             }
             RowKind::Downloads => {
-                let remove = icon_button("user-trash-symbolic", "Remove download");
                 let this = self.rc();
-                remove.connect_clicked(move |_| this.remove_download(id));
-                outer.append(&remove);
+                actions.push((
+                    "user-trash-symbolic",
+                    "Remove download",
+                    Box::new(move || this.remove_download(id)),
+                ));
             }
             RowKind::Library => {
-                let add = icon_button("list-add-symbolic", "Add to queue");
-                let next = icon_button("media-playlist-consecutive-symbolic", "Play next");
-                let download = icon_button("folder-download-symbolic", "Download");
                 let this = self.rc();
-                add.connect_clicked(move |_| this.queue_add(id, false));
+                actions.push((
+                    "list-add-symbolic",
+                    "Add to queue",
+                    Box::new(move || this.queue_add(id, false)),
+                ));
                 let this = self.rc();
-                next.connect_clicked(move |_| this.queue_add(id, true));
-                let this = self.rc();
-                download.connect_clicked(move |_| this.download(id));
-                outer.append(&add);
-                outer.append(&next);
+                actions.push((
+                    "media-playlist-consecutive-symbolic",
+                    "Play next",
+                    Box::new(move || this.queue_add(id, true)),
+                ));
                 if episode.local_path.is_none() {
-                    outer.append(&download);
+                    let this = self.rc();
+                    actions.push((
+                        "folder-download-symbolic",
+                        "Download",
+                        Box::new(move || this.download(id)),
+                    ));
                 }
+            }
+        }
+        if self.split.is_collapsed() && actions.len() > 1 {
+            outer.append(&row_menu(actions));
+        } else {
+            for (icon, label, act) in actions {
+                let button = icon_button(icon, label);
+                button.connect_clicked(move |_| act());
+                outer.append(&button);
             }
         }
         row.set_child(Some(&outer));
@@ -2211,6 +2240,42 @@ fn run_download(store: &Store, tx: &Sender<Work>, episode: &Episode, quiet: bool
             }
         }
     }
+}
+
+/// A "more" menu button holding a row's secondary actions, used at phone
+/// width. The popover closes before the action runs, because some actions
+/// rebuild the list and drop this row.
+/// Icon name, label, and what the action does.
+type RowAction<'a> = (&'a str, &'a str, Box<dyn Fn()>);
+
+fn row_menu(actions: Vec<RowAction<'_>>) -> gtk::MenuButton {
+    let popover = gtk::Popover::new();
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for (icon, label, act) in actions {
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        let content = adw::ButtonContent::builder()
+            .icon_name(icon)
+            .label(label)
+            .halign(gtk::Align::Start)
+            .build();
+        button.set_child(Some(&content));
+        let pop = popover.clone();
+        button.connect_clicked(move |_| {
+            pop.popdown();
+            act();
+        });
+        column.append(&button);
+    }
+    popover.set_child(Some(&column));
+    let menu = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("More")
+        .popover(&popover)
+        .valign(gtk::Align::Center)
+        .build();
+    menu.add_css_class("flat");
+    menu
 }
 
 fn player_bar() -> Bar {
