@@ -428,4 +428,24 @@ mod tests {
         assert_eq!(episode.mime, "audio/mp4");
         assert_eq!(episode.duration_ms, Some(65_000));
     }
+
+    #[test]
+    fn parses_omny_fixture() {
+        let xml = include_str!("../tests/fixtures/omny-wolfgang-wee.xml");
+        let feed = parse(xml).unwrap();
+        assert_eq!(feed.title, "Wolfgang Wee Uncut");
+        assert!(!feed.image_url.is_empty());
+        assert_eq!(feed.episodes.len(), 4);
+        let first = &feed.episodes[0];
+        assert_eq!(first.guid, "6d5a6bf8-0bd6-4fec-90af-b4fa0072719c");
+        assert!(
+            first.audio_url.contains("&in_playlist="),
+            "{}",
+            first.audio_url
+        );
+        assert_eq!(first.mime, "audio/mpeg");
+        assert_eq!(first.duration_ms, Some(5_844_000));
+        assert!(first.published > 0);
+        assert!(first.description.contains("Intro") || first.description.contains("Shownotes"));
+    }
 }

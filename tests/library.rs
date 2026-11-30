@@ -289,3 +289,36 @@ fn keep_streams_is_off_by_default_and_persists() {
     store.set_keep_streams_enabled(false).unwrap();
     assert!(!store.keep_streams_enabled());
 }
+
+/// Wolfgang Wee Uncut (Omny Studio) as Apple Podcasts search hands it out:
+/// many namespaces, CDATA HTML, `media:content`, non-permalink guids and a
+/// repeated item. Subscribing must leave the episodes readable for the show
+/// page and the New list.
+#[test]
+fn omny_feed_subscribes_and_lists_every_episode() {
+    let dir = scratch("omny");
+    let store = Store::open(&dir).unwrap();
+    let url = "https://www.omnycontent.com/d/playlist/x/y/z/podcast.rss";
+    let id = store
+        .subscribe_with_art(url, "Wolfgang Wee Uncut", "https://is1.example/art.jpg")
+        .unwrap();
+    let xml = include_str!("fixtures/omny-wolfgang-wee.xml");
+    let feed = lytt::feed::parse(xml).unwrap();
+    assert_eq!(feed.title, "Wolfgang Wee Uncut");
+    assert_eq!(feed.episodes.len(), 4, "the repeated item is parsed too");
+    store.apply_feed(id, &feed).unwrap();
+    let episodes = store.episodes_for_show(id).unwrap();
+    assert_eq!(episodes.len(), 3, "a repeated guid is stored once");
+    assert!(
+        episodes
+            .iter()
+            .all(|e| e.audio_url.starts_with("https://traffic.omny.fm/"))
+    );
+    assert!(episodes.iter().all(|e| e.duration_ms.unwrap_or(0) > 0));
+    assert!(episodes[0].title.starts_with("#830"));
+    assert_eq!(store.new_list().unwrap().len(), 3);
+    // A second refresh changes nothing.
+    store.apply_feed(id, &feed).unwrap();
+    assert_eq!(store.episodes_for_show(id).unwrap().len(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

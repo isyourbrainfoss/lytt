@@ -7,7 +7,7 @@ use gtk::{gio, glib};
 use lytt::art;
 use lytt::chapters;
 use lytt::inhibit::Inhibit;
-use lytt::model::{self, Episode, ItunesHit, Show};
+use lytt::model::{self, Episode, ItunesHit, Show, ShowPageState, show_page_state};
 use lytt::mpris::{self, Cmd};
 use lytt::net;
 use lytt::opml;
@@ -81,6 +81,24 @@ enum Work {
     Chapters(i64),
     /// A download thread for this episode finished (either way).
     DownloadDone(i64),
+    /// A feed refresh finished: the number of episodes stored, or why not.
+    ShowRefreshed {
+        id: i64,
+        title: String,
+        result: std::result::Result<usize, String>,
+    },
+}
+
+/// The show page on top of the navigation stack, refilled when its feed
+/// finishes refreshing.
+struct ShowPage {
+    id: i64,
+    list: gtk::ListBox,
+    status: adw::StatusPage,
+    refresh: gtk::Button,
+    page: adw::NavigationPage,
+    /// Rows built so far. Big shows have close to a thousand episodes.
+    limit: Cell<usize>,
 }
 
 struct PendingArt {
@@ -211,6 +229,11 @@ pub struct Window {
     views_dirty: Cell<u8>,
     new_limit: Cell<i64>,
     deferred_art: RefCell<Vec<PendingArt>>,
+    show_page: RefCell<Option<ShowPage>>,
+    /// Shows with a feed fetch running, so each is fetched once at a time.
+    refreshing: RefCell<std::collections::HashSet<i64>>,
+    /// The last refresh failure per show, shown on its page until it works.
+    refresh_errors: RefCell<std::collections::HashMap<i64, String>>,
 }
 
 impl Window {
@@ -398,6 +421,9 @@ impl Window {
             views_dirty: Cell::new(0),
             new_limit: Cell::new(NEW_LIST_PAGE),
             deferred_art: RefCell::new(Vec::new()),
+            show_page: RefCell::new(None),
+            refreshing: RefCell::new(std::collections::HashSet::new()),
+            refresh_errors: RefCell::new(std::collections::HashMap::new()),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.wire(refresh_btn, add_btn);
@@ -988,14 +1014,7 @@ impl Window {
             .unwrap_or_else(|_| (Vec::new(), false));
         self.fill_episode_list(&self.new_list, &episodes, RowKind::Library);
         if more {
-            let row = gtk::ListBoxRow::new();
-            row.set_widget_name("show-more");
-            let label = gtk::Label::new(Some("Show more"));
-            label.add_css_class("heading");
-            label.set_margin_top(12);
-            label.set_margin_bottom(12);
-            row.set_child(Some(&label));
-            self.new_list.append(&row);
+            self.new_list.append(&show_more_row());
             set_empty(&self.new_list, false);
         }
     }
@@ -1742,21 +1761,89 @@ impl Window {
     }
 
     fn refresh_show(&self, id: i64, url: String, title: String) {
+        if !self.refreshing.borrow_mut().insert(id) {
+            return;
+        }
+        self.update_show_page(id);
         let store = self.store.clone();
         let tx = self.work_tx.clone();
         std::thread::spawn(move || {
-            match net::fetch_feed(&url) {
-                Ok(feed) => {
-                    if let Err(err) = store.apply_feed(id, &feed) {
-                        let _ = tx.send(Work::Toast(format!("{title}: {err}")));
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(Work::Toast(format!("{title}: {err}")));
-                }
-            }
-            let _ = tx.send(Work::Reload);
+            let result = refresh_feed(&store, id, &url);
+            let _ = tx.send(Work::ShowRefreshed { id, title, result });
         });
+    }
+
+    fn refresh_show_id(&self, id: i64) {
+        let Ok(shows) = self.store.shows() else {
+            return;
+        };
+        if let Some(show) = shows.into_iter().find(|show| show.id == id) {
+            self.refresh_show(show.id, show.feed_url, show.title);
+        }
+    }
+
+    fn on_show_refreshed(&self, id: i64, title: &str, result: std::result::Result<usize, String>) {
+        self.refreshing.borrow_mut().remove(&id);
+        match result {
+            Ok(_) => {
+                self.refresh_errors.borrow_mut().remove(&id);
+            }
+            Err(err) => {
+                let name = if title.trim().is_empty() {
+                    "Feed"
+                } else {
+                    title
+                };
+                let toast = adw::Toast::new(&format!("{name}: {err}"));
+                toast.set_timeout(8);
+                toast.set_button_label(Some("Retry"));
+                let this = self.rc();
+                toast.connect_button_clicked(move |_| this.refresh_show_id(id));
+                self.toast.add_toast(toast);
+                self.refresh_errors.borrow_mut().insert(id, err);
+            }
+        }
+        self.update_show_page(id);
+    }
+
+    /// Refill the open show page if it is the show `id`.
+    fn update_show_page(&self, id: i64) {
+        let open = self.show_page.borrow().as_ref().map(|page| page.id);
+        if open == Some(id) {
+            self.fill_show_page();
+        }
+    }
+
+    fn fill_show_page(&self) {
+        let Some((id, list, status, refresh, limit)) =
+            self.show_page.borrow().as_ref().map(|page| {
+                (
+                    page.id,
+                    page.list.clone(),
+                    page.status.clone(),
+                    page.refresh.clone(),
+                    page.limit.get(),
+                )
+            })
+        else {
+            return;
+        };
+        let episodes = self.store.episodes_for_show(id);
+        let refreshing = self.refreshing.borrow().contains(&id);
+        let error = match &episodes {
+            Ok(_) => self.refresh_errors.borrow().get(&id).cloned(),
+            Err(err) => Some(err.clone()),
+        };
+        let episodes = episodes.unwrap_or_default();
+        refresh.set_sensitive(!refreshing);
+        let state = show_page_state(episodes.len(), refreshing, error.as_deref());
+        apply_show_status(&status, &state, &self.rc(), id);
+        let shown = episodes.len().min(limit);
+        self.fill_episode_list(&list, &episodes[..shown], RowKind::Library);
+        if shown < episodes.len() {
+            list.append(&show_more_row());
+            set_empty(&list, false);
+        }
     }
 
     fn subscribe_feed(&self, url: &str, title: &str, image: &str) {
@@ -1775,6 +1862,12 @@ impl Window {
                 self.refresh_show(id, url.to_string(), title.to_string());
                 self.reload_lists();
                 self.show_view("shows");
+                if let Some(dialog) = self.subscribe_dialog.borrow().clone() {
+                    dialog.close();
+                }
+                // The page shows "Fetching episodes…" and fills itself in
+                // when the fetch is done.
+                self.open_show(id);
             }
             Err(err) => self.toast(&err),
         }
@@ -1787,24 +1880,57 @@ impl Window {
         let Some(show) = shows.into_iter().find(|show| show.id == id) else {
             return;
         };
-        let episodes = self.store.episodes_for_show(id).unwrap_or_default();
         let list = episode_list();
-        self.fill_episode_list(&list, &episodes, RowKind::Library);
-        let scroll = gtk::ScrolledWindow::new();
-        scroll.set_vexpand(true);
-        scroll.set_child(Some(&view_pane(&list, "This show has no episodes yet.")));
+        let list_for_more = list.clone();
+        // The list must sit inside its Stack before it is filled, or
+        // `set_empty` finds no Stack and the page stays on "Nothing here".
+        let pane = view_pane(&list, "This show has no episodes yet.");
+        let status = pane
+            .child_by_name("empty")
+            .and_downcast::<adw::StatusPage>()
+            .expect("view_pane has a status page");
         let header = adw::HeaderBar::new();
+        let refresh = icon_button("view-refresh-symbolic", "Refresh this show");
+        header.pack_start(&refresh);
         let remove = gtk::Button::with_label("Unsubscribe");
         remove.add_css_class("destructive-action");
         header.pack_end(&remove);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&scroll));
+        toolbar.set_content(Some(&pane));
         let page = adw::NavigationPage::new(&toolbar, &show.title);
         let this = self.rc();
         let show_id = show.id;
         let show_title = show.title.clone();
         remove.connect_clicked(move |_| this.confirm_unsubscribe(show_id, show_title.clone()));
+        let this = self.rc();
+        refresh.connect_clicked(move |_| this.refresh_show_id(show_id));
+        let this = self.rc();
+        page.connect_hidden(move |hidden| {
+            let mut open = this.show_page.borrow_mut();
+            if open.as_ref().map(|p| &p.page) == Some(hidden) && hidden.parent().is_none() {
+                *open = None;
+            }
+        });
+        *self.show_page.borrow_mut() = Some(ShowPage {
+            id: show.id,
+            list,
+            status,
+            refresh,
+            page: page.clone(),
+            limit: Cell::new(NEW_LIST_PAGE as usize),
+        });
+        let this = self.rc();
+        list_for_more.connect_row_activated(move |_, row| {
+            if row.widget_name() == "show-more" {
+                if let Some(page) = this.show_page.borrow().as_ref() {
+                    page.limit
+                        .set(page.limit.get().saturating_add(NEW_LIST_PAGE as usize));
+                }
+                this.fill_show_page();
+            }
+        });
+        self.fill_show_page();
         self.nav.push(&page);
     }
 
@@ -2350,6 +2476,10 @@ impl Window {
                 Work::Search(hits) => self.show_hits(hits),
                 Work::DownloadDone(id) => {
                     self.downloading.borrow_mut().remove(&id);
+                }
+                Work::ShowRefreshed { id, title, result } => {
+                    self.on_show_refreshed(id, &title, result);
+                    reload = true;
                 }
                 Work::Chapters(id) => {
                     let current = self.play.borrow().episode.as_ref().map(|e| e.id);
@@ -3217,6 +3347,71 @@ fn episode_subtitle(episode: &Episode) -> String {
     } else {
         format!("{} · {progress}", episode.show_title)
     }
+}
+
+/// Fetch, parse and store one feed off the UI thread. A feed that parses but
+/// has no playable items is an error too, so the user is told why the show
+/// stays empty instead of seeing a silent "Nothing here".
+fn refresh_feed(store: &Store, id: i64, url: &str) -> std::result::Result<usize, String> {
+    let feed = net::fetch_feed(url)?;
+    store.apply_feed(id, &feed)?;
+    let stored = store.episodes_for_show(id)?.len();
+    if stored == 0 {
+        return Err(if feed.episodes.is_empty() {
+            "The feed lists no episodes".to_string()
+        } else {
+            "None of the feed's episodes have audio".to_string()
+        });
+    }
+    Ok(stored)
+}
+
+fn apply_show_status(status: &adw::StatusPage, state: &ShowPageState, this: &Rc<Window>, id: i64) {
+    match state {
+        ShowPageState::Episodes => {
+            status.set_child(None::<&gtk::Widget>);
+        }
+        ShowPageState::Fetching => {
+            status.set_title("Fetching episodes…");
+            status.set_description(Some("This can take a moment for big shows."));
+            let spinner = gtk::Spinner::new();
+            spinner.set_spinning(true);
+            spinner.set_size_request(32, 32);
+            status.set_child(Some(&spinner));
+        }
+        ShowPageState::Failed(err) => {
+            status.set_title("Could not fetch episodes");
+            status.set_description(Some(err));
+            let retry = gtk::Button::with_label("Try Again");
+            retry.add_css_class("pill");
+            retry.add_css_class("suggested-action");
+            retry.set_halign(gtk::Align::Center);
+            let this = this.clone();
+            retry.connect_clicked(move |_| this.refresh_show_id(id));
+            status.set_child(Some(&retry));
+        }
+        ShowPageState::Empty => {
+            status.set_title("Nothing here");
+            status.set_description(Some("This show has no episodes yet."));
+            let refresh = gtk::Button::with_label("Refresh");
+            refresh.add_css_class("pill");
+            refresh.set_halign(gtk::Align::Center);
+            let this = this.clone();
+            refresh.connect_clicked(move |_| this.refresh_show_id(id));
+            status.set_child(Some(&refresh));
+        }
+    }
+}
+
+fn show_more_row() -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.set_widget_name("show-more");
+    let label = gtk::Label::new(Some("Show more"));
+    label.add_css_class("heading");
+    label.set_margin_top(12);
+    label.set_margin_bottom(12);
+    row.set_child(Some(&label));
+    row
 }
 
 fn episode_list() -> gtk::ListBox {

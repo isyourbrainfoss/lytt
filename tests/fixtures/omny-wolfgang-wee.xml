@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xmlns:psc="http://podlove.org/simple-chapters" xmlns:omny="https://omny.fm/rss-extensions" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:acast="https://schema.acast.com/1.0/" xmlns:podcast="https://podcastindex.org/namespace/1.0" version="2.0">
+  <channel>
+    <omny:organizationId>d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540</omny:organizationId>
+    <omny:networkId>cb57f105-7870-47fd-b4e4-b0f100d9bc18</omny:networkId>
+    <omny:programId>934cbd67-03d3-4a50-8cdd-b149013ac5fc</omny:programId>
+    <omny:playlistId>86067dfc-d436-4194-a175-b149013ac6ef</omny:playlistId>
+    <language>no</language>
+    <atom:link rel="self" type="application/rss+xml" href="https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/podcast.rss" />
+    <atom:link rel="first" type="application/rss+xml" href="https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/podcast.rss?page=1" />
+    <atom:link rel="last" type="application/rss+xml" href="https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/podcast.rss?page=1" />
+    <itunes:new-feed-url>https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/podcast.rss</itunes:new-feed-url>
+    <title>Wolfgang Wee Uncut</title>
+    <itunes:subtitle>Wolfgang Wee Uncut | Lange, uredigerte samtaler, om kultur, politikk, samfunn, vitenskap, idrett, trening, kosthold, psykologi og mye mer, med spennende gjester.  For annonsering: info@modernemedia.no eller wolfgangweemailinglist@gmail.com</itunes:subtitle>
+    <link>https://www.wtv.no/</link>
+    <description><![CDATA[<p dir="ltr"><strong>&laquo;Kort sitat.&raquo;</strong> Om f&aring;r og &oslash;l.<br>00:00:00 Intro<br>00:04:01 Del to</p>]]></description>
+    <itunes:type>episodic</itunes:type>
+    <itunes:summary>Kort sammendrag.</itunes:summary>
+    <itunes:owner>
+      <itunes:name>Feliks Hernes</itunes:name>
+      <itunes:email>feliks@modernemedia.no</itunes:email>
+    </itunes:owner>
+    <itunes:author>Wolfgang Wee</itunes:author>
+    <copyright>2026 Wolfgang Wee</copyright>
+    <itunes:explicit>yes</itunes:explicit>
+    <itunes:category text="Comedy">
+      <itunes:category text="Comedy Interviews" />
+    </itunes:category>
+    <itunes:category text="Society &amp; Culture"></itunes:category>
+    <itunes:image href="https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/image.jpg?t=1712343966&amp;size=Large" />
+    <image>
+      <url>https://www.omnycontent.com/d/playlist/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/86067dfc-d436-4194-a175-b149013ac6ef/image.jpg?t=1712343966&amp;size=Large</url>
+      <title>Wolfgang Wee Uncut</title>
+      <link>https://www.wtv.no/</link>
+    </image>
+    <item>
+      <title>#830 - Caspar Seip | Dødssynd #3: Utukt - Sexavhengighet Er Ikke En Sykdom</title>
+      <itunes:title>#830 - Caspar Seip | Dødssynd #3: Utukt - Sexavhengighet Er Ikke En Sykdom</itunes:title>
+      <description><![CDATA[<p dir="ltr"><strong>&laquo;Kort sitat.&raquo;</strong> Om f&aring;r og &oslash;l.<br>00:00:00 Intro<br>00:04:01 Del to</p>]]></description>
+      <content:encoded><![CDATA[<p>Shownotes med <a href="https://example.no">lenke</a>.</p>]]></content:encoded>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:season>1</itunes:season>
+      <itunes:episode>830</itunes:episode>
+      <itunes:author>Wolfgang Wee</itunes:author>
+      <itunes:image href="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/6d5a6bf8-0bd6-4fec-90af-b4fa0072719c/image.jpg?t=1794771032&amp;size=Large" />
+      <media:content url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/6d5a6bf8-0bd6-4fec-90af-b4fa0072719c/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" type="audio/mpeg">
+        <media:player url="https://omny.fm/shows/wolfgang-wee-uncut/830-caspar-seip-d-dssynd-3-utukt-sexavhengighet-er-ikke-en-sykdom/embed?media=Audio" />
+      </media:content>
+      <media:content url="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/6d5a6bf8-0bd6-4fec-90af-b4fa0072719c/image.jpg?t=1794771032&amp;size=Large" type="image/jpeg" />
+      <guid isPermaLink="false">6d5a6bf8-0bd6-4fec-90af-b4fa0072719c</guid>
+      <omny:clipId>6d5a6bf8-0bd6-4fec-90af-b4fa0072719c</omny:clipId>
+      <pubDate>Wed, 25 Nov 2026 02:00:00 +0000</pubDate>
+      <itunes:duration>5844</itunes:duration>
+      <enclosure url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/6d5a6bf8-0bd6-4fec-90af-b4fa0072719c/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" length="93561133" type="audio/mpeg" />
+      <link>https://omny.fm/shows/wolfgang-wee-uncut/830-caspar-seip-d-dssynd-3-utukt-sexavhengighet-er-ikke-en-sykdom</link>
+    </item>
+    <item>
+      <title>#829 - Espen Teigen | Tre måneder i fengsel, remigrasjon, islam, selg NRK og advarselen Document fikk fra Redaktørforeningen</title>
+      <itunes:title>#829 - Espen Teigen | Tre måneder i fengsel, remigrasjon, islam, selg NRK og advarselen Document fikk fra Redaktørforeningen</itunes:title>
+      <description><![CDATA[<p dir="ltr"><strong>&laquo;Kort sitat.&raquo;</strong> Om f&aring;r og &oslash;l.<br>00:00:00 Intro<br>00:04:01 Del to</p>]]></description>
+      <content:encoded><![CDATA[<p>Shownotes med <a href="https://example.no">lenke</a>.</p>]]></content:encoded>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:season>1</itunes:season>
+      <itunes:episode>829</itunes:episode>
+      <itunes:author>Wolfgang Wee</itunes:author>
+      <itunes:image href="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/7c921731-05fd-49c5-9cbb-b50301051a77/image.jpg?t=1794757870&amp;size=Large" />
+      <media:content url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/7c921731-05fd-49c5-9cbb-b50301051a77/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" type="audio/mpeg">
+        <media:player url="https://omny.fm/shows/wolfgang-wee-uncut/829-espen-teigen-tre-m-neder-i-fengsel-remigrasjon-islam-selg-nrk-og-advarselen-document-fikk-fra-redakt-rforeningen/embed?media=Audio" />
+      </media:content>
+      <media:content url="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/7c921731-05fd-49c5-9cbb-b50301051a77/image.jpg?t=1794757870&amp;size=Large" type="image/jpeg" />
+      <guid isPermaLink="false">7c921731-05fd-49c5-9cbb-b50301051a77</guid>
+      <omny:clipId>7c921731-05fd-49c5-9cbb-b50301051a77</omny:clipId>
+      <pubDate>Mon, 23 Nov 2026 02:00:00 +0000</pubDate>
+      <itunes:duration>12188</itunes:duration>
+      <enclosure url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/7c921731-05fd-49c5-9cbb-b50301051a77/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" length="195054085" type="audio/mpeg" />
+      <link>https://omny.fm/shows/wolfgang-wee-uncut/829-espen-teigen-tre-m-neder-i-fengsel-remigrasjon-islam-selg-nrk-og-advarselen-document-fikk-fra-redakt-rforeningen</link>
+    </item>
+    <item>
+      <title>#828 - Mozzie Marvati | Integrering, omskjæring, barnevernet, ADHD og menns helse: «Jeg er ikke norsk, men jeg er en nordmann»</title>
+      <itunes:title>#828 - Mozzie Marvati | Integrering, omskjæring, barnevernet, ADHD og menns helse: «Jeg er ikke norsk, men jeg er en nordmann»</itunes:title>
+      <description><![CDATA[<p dir="ltr"><strong>&laquo;Kort sitat.&raquo;</strong> Om f&aring;r og &oslash;l.<br>00:00:00 Intro<br>00:04:01 Del to</p>]]></description>
+      <content:encoded><![CDATA[<p>Shownotes med <a href="https://example.no">lenke</a>.</p>]]></content:encoded>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:season>1</itunes:season>
+      <itunes:episode>828</itunes:episode>
+      <itunes:author>Wolfgang Wee</itunes:author>
+      <itunes:image href="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/image.jpg?t=1794347393&amp;size=Large" />
+      <media:content url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" type="audio/mpeg">
+        <media:player url="https://omny.fm/shows/wolfgang-wee-uncut/828-mozzie-marvati-integrering-omskj-ring-barnevernet-adhd-og-menns-helse-jeg-er-ikke-norsk-men-jeg-er-en-nordmann/embed?media=Audio" />
+      </media:content>
+      <media:content url="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/image.jpg?t=1794347393&amp;size=Large" type="image/jpeg" />
+      <guid isPermaLink="false">f59a6a63-bbe0-48c5-a318-b4fe013017f1</guid>
+      <omny:clipId>f59a6a63-bbe0-48c5-a318-b4fe013017f1</omny:clipId>
+      <pubDate>Wed, 18 Nov 2026 02:00:00 +0000</pubDate>
+      <itunes:duration>8676</itunes:duration>
+      <enclosure url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" length="138865022" type="audio/mpeg" />
+      <link>https://omny.fm/shows/wolfgang-wee-uncut/828-mozzie-marvati-integrering-omskj-ring-barnevernet-adhd-og-menns-helse-jeg-er-ikke-norsk-men-jeg-er-en-nordmann</link>
+    </item>
+    <item>
+      <title>#828 - Mozzie Marvati | Integrering, omskjæring, barnevernet, ADHD og menns helse: «Jeg er ikke norsk, men jeg er en nordmann»</title>
+      <itunes:title>#828 - Mozzie Marvati | Integrering, omskjæring, barnevernet, ADHD og menns helse: «Jeg er ikke norsk, men jeg er en nordmann»</itunes:title>
+      <description><![CDATA[<p dir="ltr"><strong>&laquo;Kort sitat.&raquo;</strong> Om f&aring;r og &oslash;l.<br>00:00:00 Intro<br>00:04:01 Del to</p>]]></description>
+      <content:encoded><![CDATA[<p>Shownotes med <a href="https://example.no">lenke</a>.</p>]]></content:encoded>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:season>1</itunes:season>
+      <itunes:episode>828</itunes:episode>
+      <itunes:author>Wolfgang Wee</itunes:author>
+      <itunes:image href="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/image.jpg?t=1794347393&amp;size=Large" />
+      <media:content url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" type="audio/mpeg">
+        <media:player url="https://omny.fm/shows/wolfgang-wee-uncut/828-mozzie-marvati-integrering-omskj-ring-barnevernet-adhd-og-menns-helse-jeg-er-ikke-norsk-men-jeg-er-en-nordmann/embed?media=Audio" />
+      </media:content>
+      <media:content url="https://www.omnycontent.com/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/image.jpg?t=1794347393&amp;size=Large" type="image/jpeg" />
+      <guid isPermaLink="false">f59a6a63-bbe0-48c5-a318-b4fe013017f1</guid>
+      <omny:clipId>f59a6a63-bbe0-48c5-a318-b4fe013017f1</omny:clipId>
+      <pubDate>Wed, 18 Nov 2026 02:00:00 +0000</pubDate>
+      <itunes:duration>8676</itunes:duration>
+      <enclosure url="https://traffic.omny.fm/d/clips/d79bdbb3-8eae-4ad2-b1f6-b0bc00cd1540/934cbd67-03d3-4a50-8cdd-b149013ac5fc/f59a6a63-bbe0-48c5-a318-b4fe013017f1/audio.mp3?utm_source=Podcast&amp;in_playlist=86067dfc-d436-4194-a175-b149013ac6ef" length="138865022" type="audio/mpeg" />
+      <link>https://omny.fm/shows/wolfgang-wee-uncut/828-mozzie-marvati-integrering-omskj-ring-barnevernet-adhd-og-menns-helse-jeg-er-ikke-norsk-men-jeg-er-en-nordmann</link>
+    </item>
+  </channel>
+</rss>

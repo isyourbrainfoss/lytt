@@ -9,24 +9,83 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USER_AGENT: &str = "PodcastGTK/0.1.0";
-const MAX_FEED_BYTES: u64 = 8 * 1024 * 1024;
+/// Sent with every request, also by GStreamer when it streams an episode.
+pub const USER_AGENT: &str = concat!(
+    "Lytt/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/isyourbrainfoss/lytt)"
+);
+/// Big shows publish every episode in one file. Wolfgang Wee Uncut is about
+/// 6 MB with 900+ items; a few long-running shows pass 20 MB.
+const MAX_FEED_BYTES: u64 = 48 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per read, not for the whole body, so a large feed on a slow phone
+/// connection is not cut off part way.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
-    let bytes = fetch_bytes(url, MAX_FEED_BYTES, Duration::from_secs(30))?;
-    String::from_utf8(bytes).map_err(|e| e.to_string())
+    let response = agent()
+        .get(url)
+        .set("User-Agent", USER_AGENT)
+        .call()
+        .map_err(describe_error)?;
+    let bytes = read_capped(response, MAX_FEED_BYTES)?;
+    text_from_bytes(bytes)
+}
+
+/// UTF-8 is what nearly every feed uses. Anything else is decoded lossily
+/// rather than failing the whole refresh.
+pub fn text_from_bytes(bytes: Vec<u8>) -> Result<String, String> {
+    let bytes = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => rest.to_vec(),
+        None => bytes,
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
+        .redirects(8)
+        .build()
+}
+
+/// Turn a ureq error into something a person can act on in a toast.
+pub fn describe_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, response) => {
+            let reason = response.status_text().to_string();
+            format!("The server answered {code} {reason}")
+        }
+        ureq::Error::Transport(transport) => {
+            let detail = transport
+                .message()
+                .map(str::to_string)
+                .unwrap_or_else(|| transport.kind().to_string());
+            format!("Could not reach the server ({detail})")
+        }
+    }
 }
 
 /// Read at most `max_bytes`. One extra byte is pulled so a response that is
 /// over the cap can be told apart from one that is exactly the cap.
 pub fn fetch_bytes(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>, String> {
     let response = ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
         .timeout(timeout)
         .build()
         .get(url)
         .set("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(describe_error)?;
+    read_capped(response, max_bytes)
+}
+
+fn read_capped(response: ureq::Response, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut reader = response.into_reader().take(max_bytes.saturating_add(1));
     let mut body = Vec::new();
     reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
@@ -36,19 +95,18 @@ pub fn fetch_bytes(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u
     Ok(body)
 }
 
+/// Fetch and parse one feed. Remote chapter files are not fetched here:
+/// with one request per episode a Podcasting 2.0 feed took over a minute
+/// before any episode was stored. They are fetched when an episode plays.
 pub fn fetch_feed(url: &str) -> Result<ParsedFeed, String> {
     let body = fetch_text(url)?;
-    let mut feed = feed::parse(&body)?;
-    for episode in &mut feed.episodes {
-        if episode.chapters.is_empty() && !episode.chapters_url.is_empty() {
-            if let Ok(json) = fetch_text(&episode.chapters_url) {
-                if let Ok(chapters) = chapters_from_podcast_json(&json) {
-                    episode.chapters = chapters;
-                }
-            }
-        }
-    }
-    Ok(feed)
+    feed::parse(&body).map_err(|err| format!("Could not read the feed ({err})"))
+}
+
+/// Remote Podcasting 2.0 chapters for one episode.
+pub fn fetch_chapters(url: &str) -> Result<Vec<crate::model::Chapter>, String> {
+    let json = fetch_text(url)?;
+    chapters_from_podcast_json(&json)
 }
 
 pub fn search_itunes(term: &str) -> Result<Vec<ItunesHit>, String> {
@@ -59,10 +117,7 @@ pub fn search_itunes(term: &str) -> Result<Vec<ItunesHit>, String> {
 /// Downloads for episodes. No overall deadline (an episode can take minutes
 /// on a phone); instead connecting and each read have their own timeout.
 fn download_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(60))
-        .build()
+    agent()
 }
 
 /// The temporary name a download is written to before it is complete.
@@ -101,7 +156,7 @@ fn download_body(url: &str, tmp: &Path) -> Result<(), String> {
         .get(url)
         .set("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(describe_error)?;
     let expected = response
         .header("Content-Length")
         .and_then(|value| value.trim().parse::<u64>().ok());

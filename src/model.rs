@@ -147,3 +147,46 @@ pub fn media_uri(episode: &Episode) -> String {
     }
     episode.audio_url.clone()
 }
+
+/// What a show page shows instead of, or above, its episode list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShowPageState {
+    /// Episodes are listed.
+    Episodes,
+    /// No episodes yet and a fetch is running.
+    Fetching,
+    /// No episodes and the last fetch failed, with the reason.
+    Failed(String),
+    /// No episodes and nothing went wrong.
+    Empty,
+}
+
+/// Stored episodes always win: a failed refresh of a show that already has
+/// episodes is reported with a toast, not by hiding the list.
+pub fn show_page_state(episodes: usize, refreshing: bool, error: Option<&str>) -> ShowPageState {
+    if episodes > 0 {
+        ShowPageState::Episodes
+    } else if refreshing {
+        ShowPageState::Fetching
+    } else if let Some(err) = error {
+        ShowPageState::Failed(err.to_string())
+    } else {
+        ShowPageState::Empty
+    }
+}
+
+#[cfg(test)]
+mod show_page_tests {
+    use super::*;
+
+    #[test]
+    fn show_page_state_prefers_episodes_then_progress_then_errors() {
+        assert_eq!(show_page_state(3, true, Some("x")), ShowPageState::Episodes);
+        assert_eq!(show_page_state(0, true, Some("x")), ShowPageState::Fetching);
+        assert_eq!(
+            show_page_state(0, false, Some("The server answered 404 Not Found")),
+            ShowPageState::Failed("The server answered 404 Not Found".into())
+        );
+        assert_eq!(show_page_state(0, false, None), ShowPageState::Empty);
+    }
+}
