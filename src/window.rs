@@ -58,6 +58,9 @@ const VIEWS: &[(&str, &str, &str, &str)] = &[
 
 /// Newest unplayed rows built at once. Further rows are a "Show more" action.
 const NEW_LIST_PAGE: i64 = 200;
+/// How long a play may take to reach PLAYING before it counts as failed.
+/// Buffering streams are exempt; this catches a pipeline that never starts.
+const PLAY_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Covers fetched before the first frame. The rest wait until deferred init.
 const EAGER_ART_ROWS: usize = 16;
 
@@ -659,6 +662,42 @@ impl Window {
         if let Some(player) = self.player.borrow().as_ref() {
             player.play();
         }
+        self.arm_start_check();
+    }
+
+    /// If audio has not started some seconds after play, and the stream is
+    /// not buffering, say so and stop showing a pause button. Without this a
+    /// sink that never connects left the UI "playing" at a frozen position.
+    fn arm_start_check(&self) {
+        if self.capture.get() {
+            return;
+        }
+        let this = self.rc();
+        glib::timeout_add_local_once(PLAY_START_TIMEOUT, move || {
+            let stalled = this
+                .player
+                .borrow()
+                .as_ref()
+                .is_some_and(|player| player.stalled());
+            if !stalled || this.buffering.get() {
+                return;
+            }
+            if let Some(player) = this.player.borrow().as_ref() {
+                player.release_device();
+            }
+            this.toast(
+                "Playback did not start. Check the network and sound output, then try again.",
+            );
+            this.after_playback_failure();
+        });
+    }
+
+    fn after_playback_failure(&self) {
+        self.buffering.set(false);
+        self.flush_position();
+        self.sync_inhibit();
+        self.refresh_chrome();
+        self.publish_mpris(false);
     }
 
     fn audio_pause(&self) {
@@ -883,6 +922,14 @@ impl Window {
                         .and_downcast::<gtk::Entry>()
                         .map(|entry| entry.text().to_string())
                         .unwrap_or_default();
+                    this.subscribe_feed(&url, "", "");
+                });
+            }
+            if let Some(entry) = find_named(&child, "feed-url").and_downcast::<gtk::Entry>() {
+                // Enter in the URL field subscribes, like the button.
+                let this = self.rc();
+                entry.connect_activate(move |entry| {
+                    let url = entry.text().to_string();
                     this.subscribe_feed(&url, "", "");
                 });
             }
@@ -1180,7 +1227,13 @@ impl Window {
             }
         }
         row.set_child(Some(&outer));
-        row.set_tooltip_text(Some(&model::plain_text(&episode.description)));
+        let notes = model::plain_text(&episode.description);
+        // Show notes can be pages long; a tooltip is a preview.
+        let mut preview: String = notes.chars().take(280).collect();
+        if preview.len() < notes.len() {
+            preview.push('…');
+        }
+        row.set_tooltip_text(Some(&preview));
         row
     }
 
@@ -1433,10 +1486,10 @@ impl Window {
             match event {
                 Event::Eos => self.on_eos(),
                 Event::Error(err) => {
-                    if self.buffering.replace(false) {
-                        inhibit_changed = true;
-                    }
+                    // The player has already dropped the failed pipeline.
                     self.toast(&err);
+                    self.after_playback_failure();
+                    inhibit_changed = false;
                 }
                 Event::Duration(ms) => self.note_duration(ms),
                 Event::Buffering(percent) => {

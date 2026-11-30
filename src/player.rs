@@ -285,6 +285,23 @@ impl Player {
         self.rate.get()
     }
 
+    /// Play was asked for but the pipeline is not in PLAYING. Buffering
+    /// keeps a stream in PAUSED, so the caller checks that separately.
+    pub fn stalled(&self) -> bool {
+        if !self.playing.get() {
+            return false;
+        }
+        let (_, current, _) = match self.mode.get() {
+            Mode::Play => self.playbin.state(gst::ClockTime::ZERO),
+            Mode::Pcm => match self.pcm.borrow().as_ref() {
+                Some(pcm) => pcm.pipeline.state(gst::ClockTime::ZERO),
+                None => return false,
+            },
+            Mode::None => return false,
+        };
+        current != gst::State::Playing
+    }
+
     pub fn is_playing(&self) -> bool {
         self.playing.get()
     }
@@ -341,11 +358,20 @@ impl Player {
 
     pub fn poll(&self) -> Vec<Event> {
         let mut events = Vec::new();
+        let mut failed = false;
         while let Ok(event) = self.rx.borrow_mut().try_recv() {
-            if let Event::Duration(ms) = &event {
-                self.duration.set(*ms);
+            match &event {
+                Event::Duration(ms) => self.duration.set(*ms),
+                Event::Error(_) => failed = true,
+                _ => {}
             }
             events.push(event);
+        }
+        if failed {
+            // A pipeline in error never plays. Drop it and keep the
+            // position, so the UI stops claiming to play and the next
+            // play opens the episode again.
+            self.release_device();
         }
         if self.duration.get() < 0 {
             if let Some(ms) = self

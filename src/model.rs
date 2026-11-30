@@ -94,14 +94,141 @@ pub fn plain_text(input: &str) -> String {
             _ => {}
         }
     }
-    let decoded = out
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
+    let decoded = decode_entities(&out);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Named entities seen in podcast show notes (HTML 4 Latin-1 plus common
+/// punctuation). Anything else is left as written.
+const ENTITIES: &[(&str, &str)] = &[
+    ("amp", "&"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("nbsp", " "),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("ndash", "–"),
+    ("mdash", "—"),
+    ("hellip", "…"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("bdquo", "„"),
+    ("sbquo", "‚"),
+    ("bull", "•"),
+    ("middot", "·"),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("deg", "°"),
+    ("euro", "€"),
+    ("pound", "£"),
+    ("times", "×"),
+    ("divide", "÷"),
+    ("iexcl", "¡"),
+    ("iquest", "¿"),
+    ("sect", "§"),
+    ("para", "¶"),
+    ("shy", ""),
+    ("zwnj", ""),
+    ("zwj", ""),
+    ("aring", "å"),
+    ("Aring", "Å"),
+    ("aelig", "æ"),
+    ("AElig", "Æ"),
+    ("oslash", "ø"),
+    ("Oslash", "Ø"),
+    ("auml", "ä"),
+    ("Auml", "Ä"),
+    ("ouml", "ö"),
+    ("Ouml", "Ö"),
+    ("uuml", "ü"),
+    ("Uuml", "Ü"),
+    ("euml", "ë"),
+    ("iuml", "ï"),
+    ("szlig", "ß"),
+    ("eacute", "é"),
+    ("Eacute", "É"),
+    ("egrave", "è"),
+    ("Egrave", "È"),
+    ("ecirc", "ê"),
+    ("aacute", "á"),
+    ("Aacute", "Á"),
+    ("agrave", "à"),
+    ("acirc", "â"),
+    ("atilde", "ã"),
+    ("iacute", "í"),
+    ("igrave", "ì"),
+    ("icirc", "î"),
+    ("oacute", "ó"),
+    ("Oacute", "Ó"),
+    ("ograve", "ò"),
+    ("ocirc", "ô"),
+    ("otilde", "õ"),
+    ("uacute", "ú"),
+    ("ugrave", "ù"),
+    ("ucirc", "û"),
+    ("ccedil", "ç"),
+    ("Ccedil", "Ç"),
+    ("ntilde", "ñ"),
+    ("Ntilde", "Ñ"),
+    ("yacute", "ý"),
+    ("yuml", "ÿ"),
+    ("thorn", "þ"),
+    ("eth", "ð"),
+];
+
+/// Decode `&name;`, `&#123;` and `&#x1F600;`. Unknown or broken references
+/// stay as they are.
+pub fn decode_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start + 1..];
+        let end = tail
+            .char_indices()
+            .take(12)
+            .find(|(_, c)| *c == ';')
+            .map(|(i, _)| i);
+        let decoded = end.and_then(|end| {
+            let name = &tail[..end];
+            let value = if let Some(num) = name.strip_prefix('#') {
+                let code = match num.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => num.parse::<u32>().ok(),
+                };
+                code.and_then(char::from_u32).map(|c| {
+                    if c == '\u{a0}' {
+                        " ".to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
+            } else {
+                ENTITIES
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            };
+            value.map(|v| (v, end))
+        });
+        match decoded {
+            Some((value, end)) => {
+                out.push_str(&value);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub fn format_clock(ms: i64) -> String {
@@ -178,6 +305,17 @@ pub fn show_page_state(episodes: usize, refreshing: bool, error: Option<&str>) -
 #[cfg(test)]
 mod show_page_tests {
     use super::*;
+
+    #[test]
+    fn plain_text_decodes_norwegian_and_numeric_entities() {
+        assert_eq!(
+            plain_text(
+                "<p>&laquo;F&aring;r &oslash;l&raquo; &ndash; &#229;&#xE6; &amp; Co&nbsp;AS</p>"
+            ),
+            "«Får øl» – åæ & Co AS"
+        );
+        assert_eq!(plain_text("AT&T &bogus; &#xZZ;"), "AT&T &bogus; &#xZZ;");
+    }
 
     #[test]
     fn show_page_state_prefers_episodes_then_progress_then_errors() {
