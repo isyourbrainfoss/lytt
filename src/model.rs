@@ -31,6 +31,8 @@ pub struct Episode {
     pub local_path: Option<String>,
     pub show_title: String,
     pub chapters_url: String,
+    /// Show artwork, used when this episode has none of its own.
+    pub show_image_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 //! Library behaviour that must hold without a display: the last episode,
 //! per-episode positions, the played threshold, the queue, and a kill.
 
-use podcast_gtk::model::ParsedEpisode;
+use podcast_gtk::model::{ParsedEpisode, ParsedFeed};
 use podcast_gtk::playback::Transport;
 use podcast_gtk::store::Store;
 use std::path::PathBuf;
@@ -33,6 +33,75 @@ fn episode(guid: &str, title: &str, duration_ms: i64) -> ParsedEpisode {
         chapters_url: String::new(),
         chapters: Vec::new(),
     }
+}
+
+#[test]
+fn search_artwork_is_kept_when_the_feed_has_no_image() {
+    let dir = scratch("artwork");
+    let store = Store::open(&dir).unwrap();
+    let show = store
+        .subscribe_with_art(
+            "https://example.com/feed.xml",
+            "Example Radio",
+            "https://cdn.example.com/600.jpg",
+        )
+        .unwrap();
+    assert_eq!(
+        store.shows().unwrap()[0].image_url,
+        "https://cdn.example.com/600.jpg"
+    );
+    let mut with_art = episode("one", "One", 1_200_000);
+    with_art.image_url = "https://cdn.example.com/ep.jpg".into();
+    let feed = ParsedFeed {
+        title: "Example Radio".into(),
+        description: String::new(),
+        site_url: String::new(),
+        image_url: String::new(),
+        author: "Ada".into(),
+        episodes: vec![with_art, episode("two", "Two", 300_000)],
+    };
+    store.apply_feed(show, &feed).unwrap();
+    assert_eq!(
+        store.shows().unwrap()[0].image_url,
+        "https://cdn.example.com/600.jpg"
+    );
+    let episodes = store.episodes_for_show(show).unwrap();
+    let one = episodes.iter().find(|item| item.guid == "one").unwrap();
+    let two = episodes.iter().find(|item| item.guid == "two").unwrap();
+    assert_eq!(one.image_url, "https://cdn.example.com/ep.jpg");
+    assert_eq!(two.image_url, "");
+    assert_eq!(one.show_image_url, "https://cdn.example.com/600.jpg");
+    let with_show_art = ParsedFeed {
+        title: "Example Radio".into(),
+        description: String::new(),
+        site_url: String::new(),
+        image_url: "https://cdn.example.com/feed.png".into(),
+        author: "Ada".into(),
+        episodes: vec![episode("two", "Two", 300_000)],
+    };
+    store.apply_feed(show, &with_show_art).unwrap();
+    assert_eq!(
+        store.shows().unwrap()[0].image_url,
+        "https://cdn.example.com/feed.png"
+    );
+    let episodes = store.episodes_for_show(show).unwrap();
+    assert_eq!(
+        episodes
+            .iter()
+            .find(|item| item.guid == "one")
+            .unwrap()
+            .image_url,
+        "https://cdn.example.com/ep.jpg"
+    );
+    assert_eq!(
+        episodes
+            .iter()
+            .find(|item| item.guid == "two")
+            .unwrap()
+            .image_url,
+        ""
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn sample_library(dir: &std::path::Path) -> (Store, i64, i64) {

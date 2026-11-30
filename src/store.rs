@@ -14,7 +14,7 @@ pub type Result<T> = std::result::Result<T, String>;
 const EPISODE_SQL: &str = "\
 SELECT e.id, e.show_id, e.guid, e.title, e.description, e.audio_url, e.mime, \
 e.duration_ms, e.published, e.image_url, e.played, e.position_ms, e.local_path, \
-s.title, e.chapters_url \
+s.title, e.chapters_url, s.image_url \
 FROM episodes e JOIN shows s ON s.id = e.show_id";
 
 #[derive(Clone)]
@@ -61,13 +61,23 @@ impl Store {
     }
 
     pub fn subscribe(&self, feed_url: &str, title: &str) -> Result<i64> {
+        self.subscribe_with_art(feed_url, title, "")
+    }
+
+    /// Subscribe, keeping `image_url` when the show does not have one yet.
+    /// Apple Podcasts search passes `artworkUrl600` here so a feed with no
+    /// `<image>` still has a cover.
+    pub fn subscribe_with_art(&self, feed_url: &str, title: &str, image_url: &str) -> Result<i64> {
         let title = if title.is_empty() { feed_url } else { title };
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO shows (title, feed_url) VALUES (?1, ?2) \
-             ON CONFLICT(feed_url) DO UPDATE SET title = CASE \
-               WHEN shows.title = shows.feed_url THEN excluded.title ELSE shows.title END",
-            params![title, feed_url],
+            "INSERT INTO shows (title, feed_url, image_url) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(feed_url) DO UPDATE SET \
+               title = CASE \
+                 WHEN shows.title = shows.feed_url THEN excluded.title ELSE shows.title END, \
+               image_url = CASE \
+                 WHEN shows.image_url = '' THEN excluded.image_url ELSE shows.image_url END",
+            params![title, feed_url, image_url],
         )
         .map_err(|e| e.to_string())?;
         conn.query_row(
@@ -91,7 +101,8 @@ impl Store {
         if !feed.title.is_empty() {
             tx.execute(
                 "UPDATE shows SET title = ?1, site_url = ?2, description = ?3, \
-                 image_url = ?4, author = ?5, last_refresh = ?6 WHERE id = ?7",
+                 image_url = CASE WHEN ?4 = '' THEN image_url ELSE ?4 END, \
+                 author = ?5, last_refresh = ?6 WHERE id = ?7",
                 params![
                     feed.title,
                     feed.site_url,
@@ -124,7 +135,8 @@ impl Store {
                    mime = excluded.mime, \
                    duration_ms = COALESCE(excluded.duration_ms, episodes.duration_ms), \
                    published = excluded.published, \
-                   image_url = excluded.image_url, \
+                   image_url = CASE WHEN excluded.image_url = '' THEN episodes.image_url \
+                                    ELSE excluded.image_url END, \
                    chapters_url = CASE WHEN excluded.chapters_url = '' THEN episodes.chapters_url \
                                        ELSE excluded.chapters_url END",
                 params![
@@ -588,6 +600,22 @@ impl Store {
         Ok(())
     }
 
+    /// Blurred now-playing backdrop. On unless the preference is `0` or
+    /// `PODCAST_GTK_NO_BLUR` is set. The environment variable wins.
+    pub fn blur_enabled(&self) -> bool {
+        if std::env::var_os("PODCAST_GTK_NO_BLUR").is_some() {
+            return false;
+        }
+        match self.setting("blur_background") {
+            Ok(Some(value)) => value != "0",
+            _ => true,
+        }
+    }
+
+    pub fn set_blur_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_setting("blur_background", if enabled { "1" } else { "0" })
+    }
+
     pub fn skip_back_ms(&self) -> i64 {
         self.setting("skip_back_ms")
             .ok()
@@ -611,19 +639,22 @@ impl Store {
         }
         let show_a = self.subscribe("https://example.com/news.xml", "Morning News")?;
         let show_b = self.subscribe("https://example.com/stories.xml", "Long Stories")?;
+        let mut harbour = demo_episode("news-2", "Harbour weather", 0, 900_000, 1_700_100_000);
+        harbour.image_url = demo_cover("harbour.png");
         let feed_a = ParsedFeed {
             title: "Morning News".into(),
             description: "A short daily news show.".into(),
             site_url: "https://example.com/news".into(),
-            image_url: String::new(),
+            image_url: demo_cover("news.png"),
             author: "Ada".into(),
             episodes: vec![
                 demo_episode("news-1", "City council notes", 0, 1_800_000, 1_700_000_000),
-                demo_episode("news-2", "Harbour weather", 0, 900_000, 1_700_100_000),
+                harbour,
                 demo_episode("news-3", "Market open", 0, 600_000, 1_700_200_000),
             ],
         };
         let mut started = demo_episode("story-1", "The long way home", 0, 2_400_000, 1_699_000_000);
+        started.image_url = demo_cover("home.png");
         started.chapters = vec![
             Chapter {
                 start_ms: 0,
@@ -690,6 +721,17 @@ impl Store {
     }
 }
 
+fn demo_cover(file: &str) -> String {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("data/demo")
+        .join(file);
+    if path.is_file() {
+        crate::model::file_uri(&path)
+    } else {
+        String::new()
+    }
+}
+
 fn demo_episode(
     guid: &str,
     title: &str,
@@ -730,6 +772,7 @@ fn map_episode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Episode> {
         local_path: local.filter(|p| !p.is_empty()),
         show_title: row.get(13)?,
         chapters_url: row.get(14)?,
+        show_image_url: row.get(15)?,
     })
 }
 
@@ -811,6 +854,27 @@ fn migrate(conn: &Connection) -> Result<()> {
         ",
     )
     .map_err(|e| e.to_string())?;
+    ensure_column(conn, "shows", "image_url", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "episodes", "image_url", "TEXT NOT NULL DEFAULT ''")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(1).map_err(|e| e.to_string())?;
+        if name == column {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -819,4 +883,90 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ParsedEpisode, ParsedFeed};
+
+    #[test]
+    fn adds_image_url_when_an_older_database_has_no_column() {
+        let dir = std::env::temp_dir().join(format!(
+            "podcast-gtk-migrate-art-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = Connection::open(dir.join(crate::paths::DB_FILE)).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE shows (
+                    id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    feed_url TEXT NOT NULL UNIQUE,
+                    site_url TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    author TEXT NOT NULL DEFAULT '',
+                    last_refresh INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE episodes (
+                    id INTEGER PRIMARY KEY,
+                    show_id INTEGER NOT NULL,
+                    guid TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    audio_url TEXT NOT NULL DEFAULT '',
+                    mime TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    played INTEGER NOT NULL DEFAULT 0,
+                    position_ms INTEGER NOT NULL DEFAULT 0,
+                    position_updated_at INTEGER NOT NULL DEFAULT 0,
+                    local_path TEXT,
+                    chapters_url TEXT NOT NULL DEFAULT '',
+                    UNIQUE(show_id, guid)
+                );
+                ",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe_with_art(
+                "https://example.com/legacy.xml",
+                "Legacy",
+                "https://example.com/art.jpg",
+            )
+            .unwrap();
+        let saved = store.shows().unwrap().into_iter().next().unwrap();
+        assert_eq!(saved.id, show);
+        assert_eq!(saved.image_url, "https://example.com/art.jpg");
+        let feed = ParsedFeed {
+            title: "Legacy".into(),
+            description: String::new(),
+            site_url: String::new(),
+            image_url: String::new(),
+            author: String::new(),
+            episodes: vec![ParsedEpisode {
+                guid: "one".into(),
+                title: "One".into(),
+                description: String::new(),
+                audio_url: "https://example.com/one.mp3".into(),
+                mime: "audio/mpeg".into(),
+                duration_ms: Some(1_000),
+                published: 1,
+                image_url: "https://example.com/ep.jpg".into(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            }],
+        };
+        store.apply_feed(show, &feed).unwrap();
+        let episode = store.episodes_for_show(show).unwrap().remove(0);
+        assert_eq!(episode.image_url, "https://example.com/ep.jpg");
+        assert_eq!(episode.show_image_url, "https://example.com/art.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
