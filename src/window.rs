@@ -1599,7 +1599,12 @@ impl Window {
             .and_then(|e| e.duration_ms)
             .unwrap_or(0)
             .saturating_mul(1000);
-        let can_go_next = self.next_queue_id().is_some();
+        // Next / Previous skip in time, so they work whenever an episode is loaded.
+        let can_go_next = has_track;
+        let art_url = episode
+            .as_ref()
+            .and_then(|e| art::cached_art_uri(&e.image_url, &e.show_image_url))
+            .unwrap_or_default();
         mpris::Snap {
             playback: playback::playback_status_name(self.player.is_playing(), has_track).into(),
             title: episode
@@ -1611,6 +1616,7 @@ impl Window {
                 .map(|e| e.show_title.clone())
                 .unwrap_or_default(),
             url: episode.as_ref().map(model::media_uri).unwrap_or_default(),
+            art_url,
             position_us: position,
             length_us: length,
             rate: self.play.borrow().speed,
@@ -1621,18 +1627,6 @@ impl Window {
                 .as_ref()
                 .map(|e| format!("/org/mpris/MediaPlayer2/PodcastGtk/Episode{}", e.id))
                 .unwrap_or_else(|| "/org/mpris/MediaPlayer2/TrackList/NoTrack".into()),
-        }
-    }
-
-    fn next_queue_id(&self) -> Option<i64> {
-        let ids = self.store.queue_ids().ok()?;
-        let current = self.play.borrow().episode.as_ref().map(|e| e.id);
-        match current {
-            Some(id) => match ids.iter().position(|item| *item == id) {
-                Some(index) => ids.get(index + 1).copied(),
-                None => ids.first().copied(),
-            },
-            None => ids.first().copied(),
         }
     }
 
@@ -1669,34 +1663,21 @@ impl Window {
                 }
             }
             Cmd::Stop => self.user_stop(),
-            Cmd::Next => {
-                if let Some(id) = self.next_queue_id() {
-                    self.play_id(id, true, true);
-                }
-            }
-            Cmd::Previous => {
-                if self.current_position() > 3_000 {
-                    self.seek_to(0);
-                } else if let Some(id) = self.previous_queue_id() {
-                    self.play_id(id, true, true);
-                } else {
-                    self.seek_to(0);
-                }
-            }
+            // Steering wheel and headset buttons skip inside the episode,
+            // AntennaPod-style. They never switch episodes.
+            Cmd::Next => self.skip(playback::steering_skip_ms(
+                true,
+                self.store.skip_back_ms(),
+                self.store.skip_forward_ms(),
+            )),
+            Cmd::Previous => self.skip(playback::steering_skip_ms(
+                false,
+                self.store.skip_back_ms(),
+                self.store.skip_forward_ms(),
+            )),
             Cmd::Seek(offset_us) => self.skip(offset_us / 1000),
             Cmd::SetPosition(position_us) => self.seek_to(position_us / 1000),
             Cmd::SetRate(rate) => self.set_speed(rate),
-        }
-    }
-
-    fn previous_queue_id(&self) -> Option<i64> {
-        let ids = self.store.queue_ids().ok()?;
-        let current = self.play.borrow().episode.as_ref().map(|e| e.id)?;
-        let index = ids.iter().position(|item| *item == current)?;
-        if index == 0 {
-            None
-        } else {
-            ids.get(index - 1).copied()
         }
     }
 
@@ -1943,7 +1924,21 @@ impl Window {
     }
 
     fn drain_art(&self) {
-        for loaded in self.art.poll() {
+        let loaded_any = {
+            let batch = self.art.poll();
+            let any = !batch.is_empty();
+            self.apply_loaded_art(batch);
+            any
+        };
+        if loaded_any {
+            // A cover may have just reached the cache; let MPRIS show it.
+            self.publish_mpris(false);
+        }
+        self.maybe_render_blur();
+    }
+
+    fn apply_loaded_art(&self, batch: Vec<crate::covers::LoadedArt>) {
+        for loaded in batch {
             if loaded.edge != art::LARGE_PX {
                 continue;
             }
@@ -1952,7 +1947,6 @@ impl Window {
                 *self.blur_key.borrow_mut() = None;
             }
         }
-        self.maybe_render_blur();
     }
 
     fn maybe_render_blur(&self) {

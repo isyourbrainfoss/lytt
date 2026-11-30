@@ -21,6 +21,8 @@ pub struct Snap {
     pub title: String,
     pub artist: String,
     pub url: String,
+    /// `file://` URI of cached cover art, empty when none is cached.
+    pub art_url: String,
     pub position_us: i64,
     pub length_us: i64,
     pub rate: f64,
@@ -37,6 +39,7 @@ impl Snap {
             title: String::new(),
             artist: String::new(),
             url: String::new(),
+            art_url: String::new(),
             position_us: 0,
             length_us: 0,
             rate: 1.0,
@@ -343,6 +346,9 @@ fn metadata(snap: &Snap) -> HashMap<String, OwnedValue> {
     if snap.length_us > 0 {
         insert(&mut map, "mpris:length", snap.length_us);
     }
+    if !snap.art_url.is_empty() {
+        insert(&mut map, "mpris:artUrl", snap.art_url.clone());
+    }
     map
 }
 
@@ -374,6 +380,7 @@ fn properties_changed(conn: &Connection, old: &Snap, new: &Snap) -> zbus::Result
     if old.title != new.title
         || old.artist != new.artist
         || old.url != new.url
+        || old.art_url != new.art_url
         || old.track != new.track
         || old.length_us != new.length_us
     {

@@ -76,6 +76,44 @@ pub fn is_cached(url: &str, edge: u32) -> bool {
     cache_path(url, edge).is_file()
 }
 
+/// `file://` URI of the best cached copy (large, else thumbnail) of the
+/// episode art, or the show art as fallback. Only returns files that exist.
+pub fn cached_art_uri_in(dir: &Path, episode: &str, show: &str) -> Option<String> {
+    let mut urls = Vec::new();
+    if !episode.trim().is_empty() {
+        urls.push(episode);
+    }
+    if !show.trim().is_empty() {
+        urls.push(show);
+    }
+    for url in urls {
+        for edge in [LARGE_PX, THUMB_PX] {
+            if let Some(path) = cached_file(dir, url, edge) {
+                let abs = path.canonicalize().unwrap_or(path);
+                return Some(file_uri(&abs));
+            }
+        }
+    }
+    None
+}
+
+pub fn cached_art_uri(episode: &str, show: &str) -> Option<String> {
+    cached_art_uri_in(&cache_dir(), episode, show)
+}
+
+fn file_uri(path: &Path) -> String {
+    let mut out = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 /// Episode art, otherwise the show art, otherwise nothing.
 pub fn choose_art_url<'a>(episode: &'a str, show: &'a str) -> Option<&'a str> {
     let episode = episode.trim();
@@ -691,6 +729,26 @@ mod tests {
         } else {
             unsafe { std::env::remove_var("PODCAST_GTK_CACHE_DIR") };
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mpris_art_uri_prefers_episode_then_show_and_needs_a_cached_file() {
+        let dir = std::env::temp_dir().join(format!("podcast-gtk-arturi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ep = "https://example.com/ep.jpg";
+        let show = "https://example.com/show.jpg";
+        assert_eq!(cached_art_uri_in(&dir, ep, show), None);
+        std::fs::write(dir.join(cache_file_name(show, THUMB_PX)), b"x").unwrap();
+        let uri = cached_art_uri_in(&dir, ep, show).unwrap();
+        assert!(uri.starts_with("file:///"), "{uri}");
+        assert!(uri.ends_with(&cache_file_name(show, THUMB_PX)), "{uri}");
+        std::fs::write(dir.join(cache_file_name(ep, LARGE_PX)), b"x").unwrap();
+        let uri = cached_art_uri_in(&dir, ep, show).unwrap();
+        assert!(uri.ends_with(&cache_file_name(ep, LARGE_PX)), "{uri}");
+        assert_eq!(cached_art_uri_in(&dir, "", ""), None);
+        assert_eq!(file_uri(Path::new("/a b/c")), "file:///a%20b/c");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

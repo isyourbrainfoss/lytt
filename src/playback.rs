@@ -84,6 +84,17 @@ pub fn resume_position(position_ms: i64, duration_ms: Option<i64>, played: bool)
     position_ms.max(0)
 }
 
+/// MPRIS Next / Previous (steering wheel, headset) as AntennaPod does it by
+/// default: skip inside the episode, never switch episodes. Returns the
+/// relative jump in milliseconds.
+pub fn steering_skip_ms(next: bool, skip_back_ms: i64, skip_forward_ms: i64) -> i64 {
+    if next {
+        skip_forward_ms.max(0)
+    } else {
+        -skip_back_ms.max(0)
+    }
+}
+
 /// How long the app stays alive paused with its window hidden, so the lock
 /// screen, the car or a headset can still resume it.
 pub const HIDDEN_PAUSED_EXIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
@@ -270,6 +281,14 @@ mod tests {
         // Unknown duration keeps it too.
         assert_eq!(resume_position(600_000, None, false), 600_000);
         assert_eq!(resume_position(-5, None, false), 0);
+    }
+
+    #[test]
+    fn steering_buttons_skip_inside_the_episode() {
+        assert_eq!(steering_skip_ms(true, 10_000, 30_000), 30_000);
+        assert_eq!(steering_skip_ms(false, 10_000, 30_000), -10_000);
+        assert_eq!(steering_skip_ms(false, 15_000, 45_000), -15_000);
+        assert_eq!(steering_skip_ms(true, -1, -1), 0);
     }
 
     #[test]
