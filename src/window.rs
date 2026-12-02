@@ -340,9 +340,9 @@ impl Window {
         let shows_list = episode_list();
         let downloads_list = crate::episode_list::EpisodeBoard::new(VIEWS[4].3);
         stack.add_named(&continue_list.stack(), Some("continue"));
-        stack.add_named(&view_pane(&queue_list, VIEWS[1].3), Some("queue"));
+        stack.add_named(&view_pane(&queue_list, VIEWS[1].3, false), Some("queue"));
         stack.add_named(&new_list.stack(), Some("new"));
-        stack.add_named(&view_pane(&shows_list, VIEWS[3].3), Some("shows"));
+        stack.add_named(&view_pane(&shows_list, VIEWS[3].3, true), Some("shows"));
         stack.add_named(&downloads_list.stack(), Some("downloads"));
         stack.set_visible_child_name("continue");
 
@@ -4906,11 +4906,20 @@ fn view_trace_label(name: &str) -> &'static str {
     }
 }
 
-fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
+fn view_pane(list: &gtk::ListBox, empty: &str, subscribe_button: bool) -> gtk::Stack {
     let status = adw::StatusPage::new();
     status.set_title("Nothing here");
     status.set_description(Some(empty));
     status.set_icon_name(Some("io.github.isyourbrainfoss.Lytt-symbolic"));
+    if subscribe_button {
+        // The first thing a new user needs.
+        let subscribe = gtk::Button::with_label("Find a podcast");
+        subscribe.add_css_class("pill");
+        subscribe.add_css_class("suggested-action");
+        subscribe.set_halign(gtk::Align::Center);
+        subscribe.set_action_name(Some("win.subscribe"));
+        status.set_child(Some(&subscribe));
+    }
     let clamp = adw::Clamp::new();
     clamp.set_maximum_size(720);
     clamp.set_margin_top(12);
