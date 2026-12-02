@@ -21,6 +21,7 @@ use crate::store::{
 };
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -348,41 +349,71 @@ pub fn match_episode<'a>(
     episode: &str,
     guid: &str,
 ) -> Option<&'a EpisodeSyncRow> {
-    if !episode.is_empty() {
-        if let Some(row) = rows.iter().find(|row| row.audio_url == episode) {
-            return Some(row);
+    EpisodeIndex::new(rows)
+        .find(rows, podcast, episode, guid)
+        .map(|index| &rows[index])
+}
+
+/// Lookup tables over one read of the library, so matching thousands of
+/// remote actions is not a scan of every episode per action.
+pub struct EpisodeIndex {
+    by_url: HashMap<String, Vec<usize>>,
+    by_guid: HashMap<String, Vec<usize>>,
+}
+
+impl EpisodeIndex {
+    pub fn new(rows: &[EpisodeSyncRow]) -> Self {
+        let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_guid: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            let key = url_key(&row.audio_url);
+            if !key.is_empty() {
+                by_url.entry(key).or_default().push(index);
+            }
+            if !row.guid.is_empty() {
+                by_guid.entry(row.guid.clone()).or_default().push(index);
+            }
         }
-        let loose: Vec<_> = rows
+        Self { by_url, by_guid }
+    }
+
+    /// Same order as [`match_episode`]: exact media URL, a loose media URL
+    /// that is unique, the guid inside the show, then a guid that is unique.
+    pub fn find(
+        &self,
+        rows: &[EpisodeSyncRow],
+        podcast: &str,
+        episode: &str,
+        guid: &str,
+    ) -> Option<usize> {
+        if !episode.is_empty() {
+            if let Some(found) = self.by_url.get(&url_key(episode)) {
+                if let Some(&index) = found.iter().find(|&&i| rows[i].audio_url == episode) {
+                    return Some(index);
+                }
+                if found.len() == 1 {
+                    return Some(found[0]);
+                }
+            }
+        }
+        if guid.is_empty() {
+            return None;
+        }
+        let found = self.by_guid.get(guid)?;
+        let in_show: Vec<usize> = found
             .iter()
-            .filter(|row| urls_match(&row.audio_url, episode))
+            .copied()
+            .filter(|&i| {
+                podcast.is_empty()
+                    || rows[i].feed_url == podcast
+                    || urls_match(&rows[i].feed_url, podcast)
+            })
             .collect();
-        if loose.len() == 1 {
-            return Some(loose[0]);
+        match in_show.len() {
+            1 => Some(in_show[0]),
+            0 if found.len() == 1 => Some(found[0]),
+            _ => None,
         }
-    }
-    if guid.is_empty() {
-        return None;
-    }
-    let in_show: Vec<_> = rows
-        .iter()
-        .filter(|row| {
-            row.guid == guid
-                && (podcast.is_empty()
-                    || row.feed_url == podcast
-                    || urls_match(&row.feed_url, podcast))
-        })
-        .collect();
-    if in_show.len() == 1 {
-        return Some(in_show[0]);
-    }
-    if in_show.len() > 1 {
-        return None;
-    }
-    let anywhere: Vec<_> = rows.iter().filter(|row| row.guid == guid).collect();
-    if anywhere.len() == 1 {
-        Some(anywhere[0])
-    } else {
-        None
     }
 }
 
@@ -499,9 +530,11 @@ pub fn retry_unmatched(store: &Store, loaded_episode_id: Option<i64>) -> Result<
         return Ok(false);
     }
     let mut rows = store.episode_sync_rows()?;
+    let index = EpisodeIndex::new(&rows);
     let mut changed = false;
     for action in actions {
-        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &index, &action, loaded_episode_id)? == Effect::Applied
+        {
             changed = true;
         }
     }
@@ -860,9 +893,11 @@ fn pull_actions(
     // One read of the library per pass. A first sync can bring thousands of
     // actions, and re-reading every episode for each one was quadratic.
     let mut rows = store.episode_sync_rows()?;
+    let index = EpisodeIndex::new(&rows);
     let stored = store.remote_actions()?;
     for action in stored {
-        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &index, &action, loaded_episode_id)? == Effect::Applied
+        {
             report.lists_changed = true;
         }
     }
@@ -880,7 +915,8 @@ fn pull_actions(
     incoming.sort_by_key(|action| action.timestamp_unix);
     let incoming = newest_per_episode(incoming);
     for action in incoming {
-        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &index, &action, loaded_episode_id)? == Effect::Applied
+        {
             report.lists_changed = true;
         }
     }
@@ -907,7 +943,7 @@ fn newest_per_episode(actions: Vec<StoredRemote>) -> Vec<StoredRemote> {
             format!("url:{}", url_key(&action.episode))
         }
     };
-    let mut last = std::collections::HashMap::new();
+    let mut last = HashMap::new();
     for (index, action) in actions.iter().enumerate() {
         if is_play(&action.action) {
             last.insert(key(action), index);
@@ -924,6 +960,7 @@ fn newest_per_episode(actions: Vec<StoredRemote>) -> Vec<StoredRemote> {
 fn consider_action(
     store: &Store,
     rows: &mut [EpisodeSyncRow],
+    index: &EpisodeIndex,
     action: &StoredRemote,
     loaded_episode_id: Option<i64>,
 ) -> Result<Effect, String> {
@@ -933,9 +970,7 @@ fn consider_action(
         }
         return Ok(Effect::Dropped);
     }
-    let Some(index) = match_episode(rows, &action.podcast, &action.episode, &action.guid)
-        .and_then(|row| rows.iter().position(|candidate| candidate.id == row.id))
-    else {
+    let Some(index) = index.find(rows, &action.podcast, &action.episode, &action.guid) else {
         hold_unmatched(store, action)?;
         return Ok(Effect::Held);
     };

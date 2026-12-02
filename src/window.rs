@@ -91,6 +91,8 @@ enum Work {
     LoginDone(std::result::Result<(), String>),
     LogoutDone(std::result::Result<(), String>),
     SyncDone(lytt::sync::SyncReport),
+    /// Held remote positions matched after a feed refresh.
+    SyncApplied,
 }
 
 /// The episode details page, refilled when the episode changes.
@@ -283,6 +285,8 @@ pub struct Window {
     /// Server and username typed into the login form, kept across a failed
     /// attempt so the form does not come back empty. Never the password.
     sync_draft: RefCell<(String, String)>,
+    /// One-shot that matches held remote positions after feed refreshes.
+    unmatched_retry: RefCell<Option<glib::SourceId>>,
 }
 
 impl Window {
@@ -509,6 +513,7 @@ impl Window {
             sync_form_gen: Cell::new(0),
             sync_form_error: RefCell::new(String::new()),
             sync_draft: RefCell::new((String::new(), String::new())),
+            unmatched_retry: RefCell::new(None),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.bind_virtual(&this.continue_list, false);
@@ -2986,13 +2991,30 @@ impl Window {
             }
         }
         self.update_show_page(id);
-        let loaded = self
-            .play
-            .borrow()
-            .episode
-            .as_ref()
-            .map(|episode| episode.id);
-        let _ = lytt::sync::retry_unmatched(&self.store, loaded);
+        self.arm_unmatched_retry();
+    }
+
+    /// Match held remote positions against newly fetched episodes. Startup
+    /// refreshes many shows at once, so this waits for them to settle, and
+    /// the matching runs on a worker, not the GTK thread.
+    fn arm_unmatched_retry(&self) {
+        if self.store.sync_account().ok().flatten().is_none() {
+            return;
+        }
+        cancel_source(&self.unmatched_retry);
+        let this = self.rc();
+        let id = glib::timeout_add_local_once(Duration::from_secs(3), move || {
+            this.unmatched_retry.borrow_mut().take();
+            let loaded = this.sync_protected_episode();
+            let store = this.store.clone();
+            let tx = this.work_tx.clone();
+            std::thread::spawn(move || {
+                if lytt::sync::retry_unmatched(&store, loaded).unwrap_or(false) {
+                    let _ = tx.send(Work::SyncApplied);
+                }
+            });
+        });
+        *self.unmatched_retry.borrow_mut() = Some(id);
     }
 
     /// Refill the open show page if it is the show `id`.
@@ -3649,12 +3671,10 @@ impl Window {
         if report.busy && report.push_only {
             self.arm_sync_push();
         }
-        let loaded = self.sync_protected_episode();
-        let mut lists =
+        // Held remote positions were already retried inside the sync, on the
+        // worker. New shows retry again after their feeds arrive.
+        let lists =
             report.lists_changed || !report.added.is_empty() || !report.removed_show_ids.is_empty();
-        if lytt::sync::retry_unmatched(&self.store, loaded).unwrap_or(false) {
-            lists = true;
-        }
         self.adopt_synced_position();
         for id in &report.removed_show_ids {
             self.drop_removed_show(*id);
@@ -4203,6 +4223,10 @@ impl Window {
                     if self.finish_sync(report) {
                         reload = true;
                     }
+                }
+                Work::SyncApplied => {
+                    self.adopt_synced_position();
+                    reload = true;
                 }
             }
         }
