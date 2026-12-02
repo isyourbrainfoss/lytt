@@ -491,9 +491,34 @@ fn linkify(text: &str) -> String {
 
 /// "18 Nov 2026" for a Unix time, in UTC (a feed date is a day, not a moment).
 pub fn format_date(unix: i64) -> String {
+    format_date_in(unix, None)
+}
+
+/// Like [`format_date`] but without the year when it is `current_unix`'s
+/// year, so a list row on a phone keeps room for the show name.
+pub fn format_date_short(unix: i64, current_unix: i64) -> String {
+    format_date_in(unix, Some(current_unix))
+}
+
+fn format_date_in(unix: i64, current: Option<i64>) -> String {
     if unix <= 0 {
         return String::new();
     }
+    let year_of = |unix: i64| civil(unix).0;
+    let hide_year = current.is_some_and(|now| year_of(now) == year_of(unix));
+    let (y, m, d) = civil(unix);
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if hide_year {
+        format!("{d} {}", MONTHS[(m - 1) as usize])
+    } else {
+        format!("{d} {} {y}", MONTHS[(m - 1) as usize])
+    }
+}
+
+/// (year, month 1-12, day) of a unix time, UTC.
+fn civil(unix: i64) -> (i64, i64, i64) {
     let days = unix.div_euclid(86_400);
     // Civil-from-days (Howard Hinnant).
     let z = days + 719_468;
@@ -506,10 +531,7 @@ pub fn format_date(unix: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    format!("{d} {} {y}", MONTHS[(m - 1) as usize])
+    (y, m, d)
 }
 
 /// Time left as "1 h 5 min left" / "12 min left", or the length when unstarted.
@@ -638,6 +660,8 @@ mod show_page_tests {
     fn dates_and_time_left() {
         assert_eq!(format_date(1_795_572_000), "25 Nov 2026");
         assert_eq!(format_date(0), "");
+        assert_eq!(format_date_short(1_795_572_000, 1_796_000_000), "25 Nov");
+        assert_eq!(format_date_short(1_795_572_000, 1_900_000_000), "25 Nov 2026");
         assert_eq!(format_date(951_782_400), "29 Feb 2000");
         assert_eq!(time_left(0, Some(5_844_000)).unwrap(), "1 h 38 min");
         assert_eq!(

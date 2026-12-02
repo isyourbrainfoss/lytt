@@ -1721,7 +1721,6 @@ impl Window {
         )));
         subtitle.add_css_class("dim-label");
         subtitle.add_css_class("caption");
-        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         subtitle.set_halign(gtk::Align::Start);
         subtitle.set_xalign(0.0);
         meta.append(&subtitle);
@@ -2086,9 +2085,10 @@ impl Window {
         if !episode.show_title.is_empty() {
             let (show, label) = show_link(false, true);
             show.add_css_class("show-link-large");
-            show.set_halign(gtk::Align::Start);
+            show.set_halign(gtk::Align::Fill);
             label.set_text(&episode.show_title);
             label.set_wrap(true);
+            label.set_max_width_chars(40);
             label.set_ellipsize(gtk::pango::EllipsizeMode::None);
             show.update_property(&[gtk::accessible::Property::Label(&format!(
                 "Open show {}",
@@ -4401,15 +4401,16 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
     title.set_justify(gtk::Justification::Center);
     title.set_halign(gtk::Align::Center);
     title.set_xalign(0.5);
-    let (show_btn, show) = show_link(false, true);
+    let (show_btn, show) = show_link(false, false);
     show_btn.add_css_class("show-link-large");
     show_btn.add_css_class("show-link-np");
-    show_btn.set_halign(gtk::Align::Center);
+    show_btn.set_halign(gtk::Align::Fill);
+    show_btn.set_margin_start(24);
+    show_btn.set_margin_end(24);
     show.set_justify(gtk::Justification::Center);
-    show.set_halign(gtk::Align::Center);
-    show.set_hexpand(false);
     show.set_xalign(0.5);
     show.set_wrap(true);
+    show.set_max_width_chars(40);
     show.set_ellipsize(gtk::pango::EllipsizeMode::None);
     show_btn.set_visible(false);
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1000.0);
@@ -4650,7 +4651,11 @@ fn episode_subtitle(
     if let Some(left) = model::time_left(position, duration_ms) {
         parts.push(left);
     }
-    let date = model::format_date(published);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let date = model::format_date_short(published, now);
     if !date.is_empty() {
         parts.push(date);
     }
@@ -4777,10 +4782,9 @@ fn virtual_row_parts() -> RowParts {
     subtitle.set_widget_name("lytt-subtitle");
     subtitle.add_css_class("dim-label");
     subtitle.add_css_class("caption");
-    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    // Time and date keep their full width; the show name gives way first.
     subtitle.set_halign(gtk::Align::Start);
     subtitle.set_xalign(0.0);
-    subtitle.set_width_chars(1);
     let (show, show_label) = show_link(true, false);
     show.set_widget_name("lytt-show");
     show_label.set_widget_name("lytt-show-label");
@@ -4924,11 +4928,13 @@ fn show_link(compact: bool, chevron: bool) -> (gtk::Button, gtk::Label) {
     let label = gtk::Label::new(None);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     label.set_xalign(0.0);
-    label.set_width_chars(1);
+    label.set_halign(gtk::Align::Fill);
+    // A wrapping label asks for a narrow "nice" shape, so every variant
+    // expands into the width the button gets.
     label.set_hexpand(true);
-    label.set_halign(gtk::Align::Start);
     if compact {
         label.add_css_class("caption");
+        label.set_width_chars(1);
     }
     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     inner.append(&label);
