@@ -6,6 +6,66 @@ The app was called Podcast GTK during development. Entries below the rename entr
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
+## 2026-12-02 — Nextcloud GPodder Sync
+
+### What
+
+Preferences → Sync logs in to the Nextcloud app GPodder Sync (`/index.php/apps/gpoddersync`) and syncs subscriptions and episode positions with AntennaPod and Kasts. The queue is not synced.
+
+The app password is stored with `oo7` 0.5 (`async-std` + `native_crypto`, no Tokio). `Keyring::new()` uses the Secret portal file backend when the process is sandboxed, and the Secret Service over D-Bus otherwise. Calls block on `async-io` on a worker thread. Attributes are `application` = `io.github.isyourbrainfoss.Lytt`, `server`, and `user`. The password is never written to SQLite, GSettings, or a file of ours, and it is never put in a log or an error string. `LYTT_SYNC_PASSWORD`, when set and non-empty, replaces the keyring read and is never written. Flatpak needs no extra permission for the portal. `--talk-name=org.freedesktop.secrets` is there so the D-Bus fallback still works inside the sandbox when the portal is missing. HTTP redirects are not followed, so the password is only sent to the normalized host.
+
+The server URL may be a host, with or without a scheme (default `https`), a trailing slash, `/index.php`, or the gPodder path. A Nextcloud subdirectory is kept. Basic auth is the Nextcloud user and an app password. `401` is "The app password was not accepted". `404` is "GPodder Sync app is not installed on this Nextcloud".
+
+A remote PLAY matches the episode media URL first (`episodes.audio_url`), then the guid inside the show whose feed URL matches `podcast`, then a guid that occurs once. Feed and media URLs treat `http` and `https` as the same and ignore one trailing slash. The remote position is applied only when its timestamp is strictly newer than `position_updated_at`. Played uses the existing rule: 95% of the duration, or 30 seconds left on a longer episode. Position 0 is not played. The episode loaded in the player is left alone, even if playback is paused. A PLAY that does not match yet, or that was skipped because the episode is loaded, is kept in `sync_remote_actions` (capped at 2000) and tried again after each feed refresh and at the next sync. The server's action cursor still moves forward.
+
+The first sync uploads every local subscription and pulls `since=0`. Remote unsubscribes are ignored on that pass, so logging in merges the two libraries. Later syncs apply removals. A show that is actually playing is not removed; the removal waits until a later sync, after playback has stopped. New remote shows are fetched in the background with no toast. Pending subscription rows cancel when add and remove meet. One pending PLAY is kept per episode, and the latest note wins. Marking played sends position = duration (or 1/1 when the duration is unknown). Marking unplayed sends position 0. Stop seeks to 0, so the other device can treat the episode as not started.
+
+Sync runs on a worker: about five seconds after the first frame, on the existing two-hour refresh, from Sync now, and about ten seconds after pause, stop, end of episode, or a seek that settles while paused. Resuming playback cancels that ten-second push. The pending row stays and goes out on the next pause or the two-hour sync. Nothing sync-related runs on the main thread before the first frame. `LYTT_BENCH` and `LYTT_CAPTURE` do not sync. Two syncs do not run at once. A failure keeps the pending rows and the previous success time. A background failure toasts only the first time, until a sync succeeds. `LYTT_OPEN_PREFERENCES=quit` opens Preferences after the first frame and quits; it is for a headless smoke run.
+
+`LYTT_BENCH` before/after was not measured.
+
+### Why
+
+AntennaPod and Kasts already share this Nextcloud app. A merge on first login avoids deleting a library that the server has never seen. Keeping unmatched actions, instead of freezing the cursor, means a position still applies after the feed arrives. The portal backend is what Flatpak can use without a talk-name; the talk-name only covers the fallback.
+
+### Files
+
+- `src/sync.rs`
+- `src/secret.rs`
+- `src/store.rs`
+- `src/window.rs`
+- `src/lib.rs`
+- `Cargo.toml`
+- `Cargo.lock`
+- `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json`
+- `build-aux/flatpak/cargo-sources.json`
+- `build-aux/flatpak/README.md`
+- `README.md`
+
+### sha256
+
+| File | sha256 |
+|---|---|
+| `src/sync.rs` | `db0ebfc26c4359d437e4f3d63428b9cd3a06e52647ce85b78694ca5cfefa6b02` |
+| `src/secret.rs` | `aebd174a2be04fcf884f11f103e60f93902bf75c62ac3831868e0be811902108` |
+| `src/store.rs` | `902ccf5232ac34476601befb73f4ae2132ea87d74f685e5edbc813eb59afb7ad` |
+| `src/window.rs` | `aa0cd9bdb7cae52b5ff813d1afdeb433f814601aac571f3f5f8fa76b0cdd0631` |
+| `src/lib.rs` | `61fa0b73997f873b419a90da1aaeec2fb6f4613a8c1fcc5d4d5b43ec3049f801` |
+| `Cargo.toml` | `ea50458dbecc0309285f10fc4ec3c962a3d415e9dd708861f5b73340b0cafe20` |
+| `Cargo.lock` | `46766f5b7af89bbc3473c8d04419ab35be19babbf44705f319dc543cd1794cf5` |
+| `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json` | `255f8a7998ab21404afdafce49433084c55b296f7f392bdebffea883ece566e9` |
+| `build-aux/flatpak/cargo-sources.json` | `c9b79ab2b9964dd024833ec3715b36e3e4a65450f2a85c67528e5a9333aee4ae` |
+| `build-aux/flatpak/README.md` | `385582af56425a144b07d311166416cb00434c385240259493f2994c139d7aac` |
+| `README.md` | `7bd7a032fde28a263ef7a48ebb10a18165fb0219cf83f7a0780b9d7b1edbce90` |
+
+### Off switch
+
+Leave the server and username empty. With no account, subscribe and playback do not queue changes, and the timers return without a network call. Log out clears the sync settings, the pending rows, and the keyring item, and keeps the library.
+
+### Rollback
+
+Revert the sync commits. The new tables are unused if the code is gone. An existing `lytt.db` keeps its shows and episodes either way.
+
 ## 2026-11-30 — Snappy lists: one screen of rows, shell paints first
 
 ### What

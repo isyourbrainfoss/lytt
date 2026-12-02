@@ -35,6 +35,7 @@ Lytt stores the current episode and a position for every episode, restores that 
 - MPRIS as `org.mpris.MediaPlayer2.Lytt` (and an instance name) so a lock screen or Bluetooth device can play, pause, seek and skip.
 - While audio is playing, the app inhibits suspend only (GTK and the desktop portal), not idle, and holds the process. The screen can still blank and lock. Closing the window hides it and leaves the audio running. Pausing after the window is hidden keeps the app and MPRIS alive, so the lock screen, a headset or the car can resume it; it saves and exits after 30 minutes paused and hidden. MPRIS Next and Previous (steering wheel, headset) skip forward and back inside the episode by the skip settings (default +30 s / −10 s), as AntennaPod does; they never switch episodes. MPRIS metadata carries `mpris:artUrl` as a `file://` path to the cached cover. A played or finished episode starts again from 0 when you play it. A sleep timer can pause after 15, 30, 45 or 60 minutes, or at the end of the episode; it only counts down while audio plays. Now playing and the player bar show the speed when it is not 1× and the time left on the sleep timer.
 - Library files live in `$XDG_DATA_HOME/lytt/` unless `LYTT_DATA_DIR` is set.
+- Sync subscriptions and episode positions with Nextcloud's GPodder Sync app. See below. The queue is not synced.
 
 This has not been tried on a phone.
 
@@ -103,6 +104,18 @@ A bundle from the [GitHub Release](https://github.com/isyourbrainfoss/lytt/relea
 ```sh
 flatpak install --user ./io.github.isyourbrainfoss.Lytt-aarch64.flatpak
 ```
+
+## Sync with Nextcloud
+
+Lytt can share subscriptions and play positions with the Nextcloud app [GPodder Sync](https://github.com/thrillfall/nextcloud-gpodder). AntennaPod and Kasts use the same API.
+
+1. In Nextcloud, install **GPodder Sync** from Apps → Multimedia.
+2. Create an app password under Personal settings → Security.
+3. In Lytt, open Preferences → Sync. Enter the server (for example `cloud.example.com`), your Nextcloud user name, and the app password, then choose Log in.
+
+What syncs: subscribed shows, and the position and played state of episodes. The queue does not. A position is sent when playback pauses or stops, when a seek settles, when an episode ends, and when you mark an episode played or unplayed. Lytt also syncs a few seconds after startup, every two hours while it is open, and when you press Sync now.
+
+The app password is kept in the desktop keyring, not in the library database. Log out removes the account from this device and leaves the podcasts where they are. The first sync merges the two sides: shows that exist only on this device are uploaded, and nothing already here is deleted.
 
 ## Data
 

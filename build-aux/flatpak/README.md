@@ -21,7 +21,12 @@ flatpak build-bundle flatpak-repo lytt-x86_64.flatpak io.github.isyourbrainfoss.
 
 Finish arguments: Wayland, fallback X11, IPC, network, PulseAudio, DRI, the MPRIS
 names `org.mpris.MediaPlayer2.Lytt` and `org.mpris.MediaPlayer2.Lytt.*`,
-and talk access to `org.freedesktop.portal.Desktop` for the idle/suspend inhibit.
+talk access to `org.freedesktop.portal.Desktop` for the idle/suspend inhibit,
+and `--talk-name=org.freedesktop.secrets`. The Nextcloud app password is stored
+with libsecret (`oo7`). Inside Flatpak, `oo7` uses the Secret portal's file
+backend and needs no extra permission for that. The D-Bus name is only for the
+fallback, when the portal is missing. `LYTT_SYNC_PASSWORD` can stand in for the
+keyring read in a headless test; it is never written.
 
 The app id changed from `io.github.isyourbrainfoss.PodcastGtk`, so a Flatpak install
 gets a new sandbox (`~/.var/app/io.github.isyourbrainfoss.Lytt/`). A host
