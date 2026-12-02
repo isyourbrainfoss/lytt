@@ -120,3 +120,40 @@ button.details-show {
   padding-left: 8px;
   padding-right: 8px;
 }
+
+/* Show names that open the show. Accent coloured like a link; the button is
+   the tap target, so it is tall even where the text is a small caption. */
+button.show-link {
+  min-height: 34px;
+  padding: 0 6px;
+  margin: 0 -6px;
+  font-weight: normal;
+  color: @accent_color;
+}
+
+button.show-link.show-link-compact {
+  padding: 4px 6px;
+}
+
+button.show-link.show-link-large {
+  min-height: 44px;
+}
+
+/* Over the blurred cover the accent can lose contrast. */
+button.show-link.show-link-np {
+  color: @window_fg_color;
+}
+
+.player-bar button.bar-title {
+  min-height: 28px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.player-bar button.bar-show {
+  min-height: 30px;
+  padding-top: 0;
+  padding-bottom: 0;
+  margin-left: 0;
+  margin-right: 0;
+}

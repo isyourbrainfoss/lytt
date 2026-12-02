@@ -197,6 +197,7 @@ pub struct Window {
     downloads_list: crate::episode_list::EpisodeBoard,
     bar_title: gtk::Label,
     bar_sub: gtk::Label,
+    bar_show: gtk::Button,
     bar_play: gtk::Button,
     bar_back: gtk::Button,
     bar_fwd: gtk::Button,
@@ -412,6 +413,7 @@ impl Window {
             downloads_list,
             bar_title: bar.title,
             bar_sub: bar.subtitle,
+            bar_show: bar.show,
             bar_play: bar.play,
             bar_back: bar.back,
             bar_fwd: bar.forward,
@@ -479,9 +481,9 @@ impl Window {
             in_show_view: Cell::new(false),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
-        this.bind_virtual(&this.continue_list);
-        this.bind_virtual(&this.new_list);
-        this.bind_virtual(&this.downloads_list);
+        this.bind_virtual(&this.continue_list, false);
+        this.bind_virtual(&this.new_list, false);
+        this.bind_virtual(&this.downloads_list, false);
         this.wire(refresh_btn, add_btn);
         this.reload_lists();
         this.refresh_skip_labels();
@@ -1125,6 +1127,13 @@ impl Window {
         let this = self.rc();
         self.bar_open
             .connect_clicked(move |_| this.open_now_playing());
+        let this = self.rc();
+        self.bar_show.connect_clicked(move |_| {
+            let id = this.play.borrow().episode.as_ref().map(|e| e.show_id);
+            if let Some(id) = id {
+                this.open_show(id);
+            }
+        });
 
         let this = self.rc();
         self.bar_scale.connect_change_value(move |_, _, value| {
@@ -1160,6 +1169,13 @@ impl Window {
     }
 
     fn wire_now_playing(&self, np: &NowPlaying) {
+        let this = self.rc();
+        np.show_btn.connect_clicked(move |_| {
+            let id = this.play.borrow().episode.as_ref().map(|e| e.show_id);
+            if let Some(id) = id {
+                this.open_show(id);
+            }
+        });
         let this = self.rc();
         np.info.connect_clicked(move |_| {
             let id = this.play.borrow().episode.as_ref().map(|e| e.id);
@@ -1461,13 +1477,15 @@ impl Window {
 
     /// Row factory for one recycled episode list. The board builds a screen
     /// of rows once and asks us to rebind them as the user scrolls.
-    fn bind_virtual(&self, board: &crate::episode_list::EpisodeBoard) {
+    /// `in_show` is true on a show's own page, where the show name is
+    /// redundant and is left out.
+    fn bind_virtual(&self, board: &crate::episode_list::EpisodeBoard, in_show: bool) {
         let this = self.rc();
         board.connect_rows(
             move || this.setup_virtual_row(),
             {
                 let this = self.rc();
-                move |row, episode| this.bind_virtual_row(row, episode)
+                move |row, episode| this.bind_virtual_row(row, episode, in_show)
             },
             {
                 let this = self.rc();
@@ -1486,6 +1504,15 @@ impl Window {
                 return;
             };
             this.play_id(id, false, true);
+        });
+        let this = self.rc();
+        parts.show.connect_clicked(move |button| {
+            let Some(id) = row_episode_id(button.upcast_ref()) else {
+                return;
+            };
+            if let Some(episode) = this.episode_on_screen(id) {
+                this.open_show(episode.show_id);
+            }
         });
         let this = self.rc();
         parts.menu.connect_clicked(move |button| {
@@ -1546,7 +1573,7 @@ impl Window {
             .or_else(|| self.downloads_list.episode_by_id(id))
     }
 
-    fn bind_virtual_row(&self, row: &gtk::Widget, episode: &EpisodeRef) {
+    fn bind_virtual_row(&self, row: &gtk::Widget, episode: &EpisodeRef, in_show: bool) {
         let Some(parts) = row_parts(row) else {
             return;
         };
@@ -1561,8 +1588,18 @@ impl Window {
             episode.position_ms,
             episode.duration_ms,
             episode.published,
-            &episode.show_title,
         ));
+        let show_known = !in_show && !episode.show_title.is_empty();
+        parts.show.set_visible(show_known);
+        if show_known {
+            parts.show_label.set_text(&episode.show_title);
+            parts
+                .show
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Open show {}",
+                    episode.show_title
+                ))]);
+        }
         parts
             .downloaded
             .set_visible(has_local_file(episode.local_path.as_deref()));
@@ -1676,22 +1713,30 @@ impl Window {
             done.set_tooltip_text(Some("Played"));
             meta.append(&done);
         }
-        // Time first, so it survives the ellipsis at 360 px.
         let subtitle = gtk::Label::new(Some(&episode_subtitle(
             episode.played,
             episode.position_ms,
             episode.duration_ms,
             episode.published,
-            &episode.show_title,
         )));
         subtitle.add_css_class("dim-label");
         subtitle.add_css_class("caption");
         subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
         subtitle.set_halign(gtk::Align::Start);
         subtitle.set_xalign(0.0);
-        subtitle.set_width_chars(1);
-        subtitle.set_hexpand(true);
         meta.append(&subtitle);
+        if !episode.show_title.is_empty() {
+            let (show, show_label) = show_link(true, false);
+            show_label.set_text(&episode.show_title);
+            show.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Open show {}",
+                episode.show_title
+            ))]);
+            let this = self.rc();
+            let show_id = episode.show_id;
+            show.connect_clicked(move |_| this.open_show(show_id));
+            meta.append(&show);
+        }
         text.append(&title);
         text.append(&meta);
         outer.append(&text);
@@ -2039,16 +2084,16 @@ impl Window {
         title.set_width_chars(1);
         heading.append(&title);
         if !episode.show_title.is_empty() {
-            let show = gtk::Button::with_label(&episode.show_title);
-            show.add_css_class("flat");
-            show.add_css_class("details-show");
+            let (show, label) = show_link(false, true);
+            show.add_css_class("show-link-large");
             show.set_halign(gtk::Align::Start);
-            show.set_tooltip_text(Some("Open show"));
-            if let Some(label) = show.child().and_downcast::<gtk::Label>() {
-                label.set_wrap(true);
-                label.set_xalign(0.0);
-                label.add_css_class("dim-label");
-            }
+            label.set_text(&episode.show_title);
+            label.set_wrap(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+            show.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Open show {}",
+                episode.show_title
+            ))]);
             let this = self.rc();
             let show_id = episode.show_id;
             show.connect_clicked(move |_| this.open_show(show_id));
@@ -2948,8 +2993,27 @@ impl Window {
         let Ok(Some(show)) = self.store.show(id) else {
             return;
         };
+        // From Now playing: close it first, so Back from the show goes to
+        // where the user was before. A show already open further down the
+        // stack is returned to instead of being stacked again.
+        if self.now_playing_showing() {
+            self.nav.pop();
+        }
+        let name = format!("show-{id}");
+        let open = self
+            .nav
+            .navigation_stack()
+            .iter::<adw::NavigationPage>()
+            .flatten()
+            .find(|page| page.widget_name() == name);
+        if let Some(open) = open {
+            if self.nav.visible_page().as_ref() != Some(&open) {
+                self.nav.pop_to_page(&open);
+            }
+            return;
+        }
         let board = crate::episode_list::EpisodeBoard::new("This show has no episodes yet.");
-        self.bind_virtual(&board);
+        self.bind_virtual(&board, true);
         let pane = board.stack();
         let Some(status) = board.status() else {
             return;
@@ -2983,6 +3047,7 @@ impl Window {
         toolbar.set_content(Some(&pane));
         let page = adw::NavigationPage::new(&toolbar, &show.title);
         page.set_tag(Some("show"));
+        page.set_widget_name(&name);
         let this = self.rc();
         refresh.connect_clicked(move |_| this.refresh_show_id(show_id));
         let this = self.rc();
@@ -3452,6 +3517,7 @@ impl Window {
             .unwrap_or("");
         self.bar_title.set_text(title);
         self.bar_sub.set_text(show);
+        self.bar_show.set_visible(!show.is_empty());
         self.bar_pos.set_text(&model::format_clock(position));
         let playing = self.audio_playing();
         let icon = if playing {
@@ -3471,6 +3537,7 @@ impl Window {
         if let Some(np) = self.np() {
             np.title.set_text(title);
             np.show.set_text(show);
+            np.show_btn.set_visible(!show.is_empty());
             np.position.set_text(&model::format_clock(position));
             np.duration.set_text(
                 &duration
@@ -4102,6 +4169,7 @@ struct Bar {
     root: gtk::Overlay,
     title: gtk::Label,
     subtitle: gtk::Label,
+    show: gtk::Button,
     status: gtk::Label,
     play: gtk::Button,
     back: gtk::Button,
@@ -4215,34 +4283,36 @@ fn player_bar() -> Bar {
     row.set_margin_end(8);
     let cover = crate::covers::bar_cover();
     cover.root.set_margin_top(2);
+    // Two tap targets: the title opens Now playing, the show name opens the show.
     let text_btn = gtk::Button::new();
     text_btn.add_css_class("flat");
+    text_btn.add_css_class("bar-title");
     text_btn.set_hexpand(true);
     text_btn.set_tooltip_text(Some("Now playing"));
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let title = gtk::Label::new(Some("Nothing playing"));
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     title.set_halign(gtk::Align::Start);
+    title.set_hexpand(true);
     title.set_xalign(0.0);
-    let subtitle = gtk::Label::new(None);
-    subtitle.add_css_class("dim-label");
-    subtitle.add_css_class("caption");
-    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    subtitle.set_halign(gtk::Align::Start);
-    subtitle.set_hexpand(true);
-    subtitle.set_xalign(0.0);
     // Speed and sleep timer, only while one of them is not the default.
     let status = gtk::Label::new(None);
     status.add_css_class("caption");
     status.add_css_class("accent");
     status.add_css_class("numeric");
     status.set_visible(false);
-    let sub_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    sub_row.append(&subtitle);
-    sub_row.append(&status);
-    text.append(&title);
-    text.append(&sub_row);
-    text_btn.set_child(Some(&text));
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    title_row.append(&title);
+    title_row.append(&status);
+    text_btn.set_child(Some(&title_row));
+    let (show, subtitle) = show_link(true, false);
+    show.add_css_class("bar-show");
+    show.set_halign(gtk::Align::Fill);
+    show.set_visible(false);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    text.append(&text_btn);
+    text.append(&show);
     let back = gtk::Button::with_label("−10");
     back.set_tooltip_text(Some("Skip back 10 seconds"));
     back.add_css_class("flat");
@@ -4260,7 +4330,7 @@ fn player_bar() -> Bar {
         button.set_valign(gtk::Align::Center);
     }
     row.append(&cover.root);
-    row.append(&text_btn);
+    row.append(&text);
     row.append(&back);
     row.append(&play);
     row.append(&forward);
@@ -4280,6 +4350,7 @@ fn player_bar() -> Bar {
         root,
         title,
         subtitle,
+        show,
         status,
         play,
         back,
@@ -4296,6 +4367,7 @@ fn player_bar() -> Bar {
 struct NowPlaying {
     title: gtk::Label,
     show: gtk::Label,
+    show_btn: gtk::Button,
     scale: gtk::Scale,
     position: gtk::Label,
     duration: gtk::Label,
@@ -4329,11 +4401,17 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
     title.set_justify(gtk::Justification::Center);
     title.set_halign(gtk::Align::Center);
     title.set_xalign(0.5);
-    let show = gtk::Label::new(None);
-    show.add_css_class("dim-label");
-    show.set_halign(gtk::Align::Center);
+    let (show_btn, show) = show_link(false, true);
+    show_btn.add_css_class("show-link-large");
+    show_btn.add_css_class("show-link-np");
+    show_btn.set_halign(gtk::Align::Center);
     show.set_justify(gtk::Justification::Center);
+    show.set_halign(gtk::Align::Center);
+    show.set_hexpand(false);
+    show.set_xalign(0.5);
     show.set_wrap(true);
+    show.set_ellipsize(gtk::pango::EllipsizeMode::None);
+    show_btn.set_visible(false);
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1000.0);
     scale.set_draw_value(false);
     scale.set_hexpand(true);
@@ -4394,7 +4472,7 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
     body.set_margin_end(16);
     body.append(&cover.root);
     body.append(&title);
-    body.append(&show);
+    body.append(&show_btn);
     body.append(&times);
     body.append(&controls);
     body.append(&extras);
@@ -4430,6 +4508,7 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
         NowPlaying {
             title,
             show,
+            show_btn,
             scale,
             position,
             duration,
@@ -4559,14 +4638,12 @@ fn label_markup_ok(markup: &str) -> bool {
     gtk::pango::parse_markup(&plain, '\0').is_ok()
 }
 
-/// "15 min left · 25 Nov 2026 · Show": time first, so it is what survives
-/// the ellipsis on a narrow phone.
+/// "15 min left · 25 Nov 2026". The show name is its own tappable button.
 fn episode_subtitle(
     played: bool,
     position_ms: i64,
     duration_ms: Option<i64>,
     published: i64,
-    show_title: &str,
 ) -> String {
     let position = if played { 0 } else { position_ms };
     let mut parts = Vec::new();
@@ -4576,9 +4653,6 @@ fn episode_subtitle(
     let date = model::format_date(published);
     if !date.is_empty() {
         parts.push(date);
-    }
-    if !show_title.is_empty() {
-        parts.push(show_title.to_string());
     }
     if parts.is_empty() {
         "–".into()
@@ -4647,6 +4721,8 @@ struct RowParts {
     cover: gtk::Widget,
     title: gtk::Label,
     subtitle: gtk::Label,
+    show: gtk::Button,
+    show_label: gtk::Label,
     downloaded: gtk::Image,
     played: gtk::Image,
     picture: gtk::Picture,
@@ -4705,10 +4781,13 @@ fn virtual_row_parts() -> RowParts {
     subtitle.set_halign(gtk::Align::Start);
     subtitle.set_xalign(0.0);
     subtitle.set_width_chars(1);
-    subtitle.set_hexpand(true);
+    let (show, show_label) = show_link(true, false);
+    show.set_widget_name("lytt-show");
+    show_label.set_widget_name("lytt-show-label");
     meta.append(&downloaded);
     meta.append(&played);
     meta.append(&subtitle);
+    meta.append(&show);
     text.append(&title);
     text.append(&meta);
     root.append(&text);
@@ -4727,6 +4806,8 @@ fn virtual_row_parts() -> RowParts {
         cover: cover.root,
         title,
         subtitle,
+        show,
+        show_label,
         downloaded,
         played,
         picture: cover.picture,
@@ -4743,6 +4824,8 @@ fn row_parts(row: &gtk::Widget) -> Option<RowParts> {
     Some(RowParts {
         title: find_named(row, "lytt-title")?.downcast().ok()?,
         subtitle: find_named(row, "lytt-subtitle")?.downcast().ok()?,
+        show: find_named(row, "lytt-show")?.downcast().ok()?,
+        show_label: find_named(row, "lytt-show-label")?.downcast().ok()?,
         downloaded: find_named(row, "lytt-downloaded")?.downcast().ok()?,
         played: find_named(row, "lytt-played")?.downcast().ok()?,
         picture: find_picture(row)?,
@@ -4832,6 +4915,38 @@ fn view_pane(list: &gtk::ListBox, empty: &str) -> gtk::Stack {
     stack.add_named(&status, Some("empty"));
     stack.set_visible_child_name("empty");
     stack
+}
+
+/// A show name that opens the show. Looks like a link (accent colour, and a
+/// chevron when `chevron`), and is a real button, so it takes touch, Enter and
+/// Space. Returns the button and its label.
+fn show_link(compact: bool, chevron: bool) -> (gtk::Button, gtk::Label) {
+    let label = gtk::Label::new(None);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_xalign(0.0);
+    label.set_width_chars(1);
+    label.set_hexpand(true);
+    label.set_halign(gtk::Align::Start);
+    if compact {
+        label.add_css_class("caption");
+    }
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    inner.append(&label);
+    if chevron {
+        let arrow = gtk::Image::from_icon_name("go-next-symbolic");
+        arrow.set_pixel_size(12);
+        inner.append(&arrow);
+    }
+    let button = gtk::Button::new();
+    button.set_child(Some(&inner));
+    button.add_css_class("flat");
+    button.add_css_class("show-link");
+    if compact {
+        button.add_css_class("show-link-compact");
+    }
+    button.set_valign(gtk::Align::Center);
+    button.set_tooltip_text(Some("Open show"));
+    (button, label)
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
