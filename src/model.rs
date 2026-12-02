@@ -661,7 +661,10 @@ mod show_page_tests {
         assert_eq!(format_date(1_795_572_000), "25 Nov 2026");
         assert_eq!(format_date(0), "");
         assert_eq!(format_date_short(1_795_572_000, 1_796_000_000), "25 Nov");
-        assert_eq!(format_date_short(1_795_572_000, 1_900_000_000), "25 Nov 2026");
+        assert_eq!(
+            format_date_short(1_795_572_000, 1_900_000_000),
+            "25 Nov 2026"
+        );
         assert_eq!(format_date(951_782_400), "29 Feb 2000");
         assert_eq!(time_left(0, Some(5_844_000)).unwrap(), "1 h 38 min");
         assert_eq!(
