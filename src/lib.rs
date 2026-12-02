@@ -11,7 +11,9 @@ pub mod net;
 pub mod opml;
 pub mod paths;
 pub mod playback;
+mod secret;
 pub mod store;
+pub mod sync;
 
 #[cfg(feature = "ui")]
 pub mod inhibit;

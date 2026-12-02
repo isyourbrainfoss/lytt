@@ -11,6 +11,120 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+const SYNC_SERVER: &str = "sync_server";
+const SYNC_USER: &str = "sync_user";
+const SYNC_SUBS_SINCE: &str = "sync_subs_since";
+const SYNC_ACTIONS_SINCE: &str = "sync_actions_since";
+const SYNC_LAST_UNIX: &str = "sync_last_unix";
+const SYNC_LAST_ERROR: &str = "sync_last_error";
+const SYNC_BOOTSTRAPPED: &str = "sync_bootstrapped";
+const SYNC_FAILURE_SEEN: &str = "sync_failure_seen";
+
+/// How many unmatched remote actions to keep. Older rows are dropped.
+pub const REMOTE_ACTION_CAP: i64 = 2000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncAccount {
+    pub server: String,
+    pub username: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubOp {
+    Add,
+    Remove,
+}
+
+impl SubOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubOp::Add => "add",
+            SubOp::Remove => "remove",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "add" => Some(SubOp::Add),
+            "remove" => Some(SubOp::Remove),
+            _ => None,
+        }
+    }
+}
+
+/// Add then remove (or the other way) of a feed that has not been pushed yet
+/// leaves nothing to send. A repeated op stays as that op.
+pub fn coalesce_sub(existing: Option<SubOp>, incoming: SubOp) -> Option<SubOp> {
+    match existing {
+        Some(prev) if prev != incoming => None,
+        _ => Some(incoming),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSub {
+    pub feed_url: String,
+    pub op: SubOp,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAction {
+    pub episode_id: i64,
+    pub episode_url: String,
+    pub guid: String,
+    pub podcast: String,
+    pub position: i64,
+    pub started: i64,
+    pub total: i64,
+    pub timestamp: String,
+    pub timestamp_unix: i64,
+    pub updated_at: i64,
+}
+
+/// Why a play action is being queued. `Played` sends position = duration so
+/// other apps treat it as finished. `Unplayed` sends position 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayNote {
+    Position,
+    Played,
+    Unplayed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpisodeSyncRow {
+    pub id: i64,
+    pub show_id: i64,
+    pub guid: String,
+    pub audio_url: String,
+    pub feed_url: String,
+    pub position_ms: i64,
+    pub duration_ms: Option<i64>,
+    pub played: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredRemote {
+    pub id: i64,
+    pub podcast: String,
+    pub episode: String,
+    pub guid: String,
+    pub action: String,
+    pub timestamp: String,
+    pub timestamp_unix: i64,
+    pub position: i64,
+    pub started: i64,
+    pub total: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncCursor {
+    pub last_unix: i64,
+    pub error: String,
+    pub failure_seen: bool,
+}
+
 const EPISODE_SQL: &str = "\
 SELECT e.id, e.show_id, e.guid, e.title, e.description, e.audio_url, e.mime, \
 e.duration_ms, e.published, e.image_url, e.played, e.position_ms, e.local_path, \
@@ -72,8 +186,24 @@ impl Store {
 
     /// Subscribe, keeping `image_url` when the show does not have one yet.
     /// Apple Podcasts search passes `artworkUrl600` here so a feed with no
-    /// `<image>` still has a cover.
+    /// `<image>` still has a cover. Queues a sync add when an account is set.
     pub fn subscribe_with_art(&self, feed_url: &str, title: &str, image_url: &str) -> Result<i64> {
+        let id = self.insert_show(feed_url, title, image_url)?;
+        self.queue_sub(feed_url, SubOp::Add)?;
+        Ok(id)
+    }
+
+    /// Subscribe because the server said so. Does not queue a change to send
+    /// back. `true` when this device did not already have the feed.
+    pub fn subscribe_remote(&self, feed_url: &str) -> Result<(i64, bool)> {
+        if let Some(id) = self.find_show_id(feed_url)? {
+            return Ok((id, false));
+        }
+        let id = self.insert_show(feed_url, feed_url, "")?;
+        Ok((id, true))
+    }
+
+    fn insert_show(&self, feed_url: &str, title: &str, image_url: &str) -> Result<i64> {
         let title = if title.is_empty() { feed_url } else { title };
         let conn = self.lock();
         conn.execute(
@@ -94,11 +224,63 @@ impl Store {
         .map_err(|e| e.to_string())
     }
 
+    /// Exact feed URL, then a match that ignores http/https and a trailing slash.
+    fn find_show_id(&self, feed_url: &str) -> Result<Option<i64>> {
+        let exact = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT id FROM shows WHERE feed_url = ?1",
+                params![feed_url],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        Ok(self
+            .shows()?
+            .into_iter()
+            .find(|show| crate::sync::urls_match(&show.feed_url, feed_url))
+            .map(|show| show.id))
+    }
+
     pub fn unsubscribe(&self, show_id: i64) -> Result<()> {
-        let conn = self.lock();
-        conn.execute("DELETE FROM shows WHERE id = ?1", params![show_id])
-            .map_err(|e| e.to_string())?;
+        self.remove_show(show_id, true)?;
         Ok(())
+    }
+
+    /// Remove a show the server dropped. Does not queue a remove to send back.
+    /// Returns downloaded file paths the caller should delete.
+    pub fn unsubscribe_remote(&self, show_id: i64) -> Result<Vec<String>> {
+        self.remove_show(show_id, false)
+    }
+
+    fn remove_show(&self, show_id: i64, queue: bool) -> Result<Vec<String>> {
+        let show = self.show(show_id)?;
+        let files = self
+            .downloads_for_show(show_id)?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>();
+        {
+            let conn = self.lock();
+            conn.execute("DELETE FROM shows WHERE id = ?1", params![show_id])
+                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM sync_deferred_unsub WHERE show_id = ?1",
+                params![show_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(show) = show {
+            self.delete_remote_for_feed(&show.feed_url)?;
+            if queue {
+                self.queue_sub(&show.feed_url, SubOp::Remove)?;
+            }
+        }
+        Ok(files)
     }
 
     pub fn apply_feed(&self, show_id: i64, feed: &ParsedFeed) -> Result<()> {
@@ -372,12 +554,30 @@ impl Store {
 
     /// Mark every episode of a show played. Returns how many changed.
     pub fn mark_show_played(&self, show_id: i64) -> Result<usize> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE episodes SET played = 1, position_ms = 0 WHERE show_id = ?1 AND played = 0",
-            params![show_id],
-        )
-        .map_err(|e| e.to_string())
+        let ids = {
+            let conn = self.lock();
+            let ids = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM episodes WHERE show_id = ?1 AND played = 0")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![show_id], |row| row.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            conn.execute(
+                "UPDATE episodes SET played = 1, position_ms = 0, position_updated_at = ?1 \
+                 WHERE show_id = ?2 AND played = 0",
+                params![unix_now(), show_id],
+            )
+            .map_err(|e| e.to_string())?;
+            ids
+        };
+        for id in &ids {
+            self.note_play(*id, PlayNote::Played)?;
+        }
+        Ok(ids.len())
     }
 
     /// Shows whose last successful refresh is older than `max_age_secs`
@@ -419,15 +619,25 @@ impl Store {
     }
 
     pub fn mark_played(&self, episode_id: i64, played: bool) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            // Either way the episode starts from the top next time, and it
-            // leaves Continue.
-            "UPDATE episodes SET played = ?1, position_ms = 0 WHERE id = ?2",
-            params![i64::from(played), episode_id],
+        {
+            let conn = self.lock();
+            conn.execute(
+                // Either way the episode starts from the top next time, and it
+                // leaves Continue. The timestamp is what sync compares.
+                "UPDATE episodes SET played = ?1, position_ms = 0, position_updated_at = ?2 \
+                 WHERE id = ?3",
+                params![i64::from(played), unix_now(), episode_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.note_play(
+            episode_id,
+            if played {
+                PlayNote::Played
+            } else {
+                PlayNote::Unplayed
+            },
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     /// Write the playhead and the "what was I listening to" row.
@@ -837,6 +1047,459 @@ impl Store {
         Ok(())
     }
 
+    pub fn sync_account(&self) -> Result<Option<SyncAccount>> {
+        let server = self.setting(SYNC_SERVER)?.unwrap_or_default();
+        let username = self.setting(SYNC_USER)?.unwrap_or_default();
+        if server.is_empty() || username.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SyncAccount { server, username }))
+    }
+
+    /// Remember the server and user, and start the next sync as a merge.
+    /// The password is not stored here.
+    pub fn set_sync_account(&self, server: &str, username: &str) -> Result<()> {
+        self.set_setting(SYNC_SERVER, server)?;
+        self.set_setting(SYNC_USER, username)?;
+        self.set_setting(SYNC_SUBS_SINCE, "0")?;
+        self.set_setting(SYNC_ACTIONS_SINCE, "0")?;
+        self.set_setting(SYNC_BOOTSTRAPPED, "0")?;
+        self.set_setting(SYNC_LAST_UNIX, "0")?;
+        self.set_setting(SYNC_LAST_ERROR, "")?;
+        self.set_setting(SYNC_FAILURE_SEEN, "0")?;
+        Ok(())
+    }
+
+    pub fn clear_sync_state(&self) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM settings WHERE key IN \
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                SYNC_SERVER,
+                SYNC_USER,
+                SYNC_SUBS_SINCE,
+                SYNC_ACTIONS_SINCE,
+                SYNC_LAST_UNIX,
+                SYNC_LAST_ERROR,
+                SYNC_BOOTSTRAPPED,
+                SYNC_FAILURE_SEEN,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sync_pending_subs", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sync_pending_actions", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sync_remote_actions", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM sync_deferred_unsub", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn sync_bootstrapped(&self) -> Result<bool> {
+        Ok(self.setting(SYNC_BOOTSTRAPPED)?.as_deref() == Some("1"))
+    }
+
+    pub fn set_sync_bootstrapped(&self, value: bool) -> Result<()> {
+        self.set_setting(SYNC_BOOTSTRAPPED, if value { "1" } else { "0" })
+    }
+
+    pub fn sync_subs_since(&self) -> Result<i64> {
+        Ok(self
+            .setting(SYNC_SUBS_SINCE)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_sync_subs_since(&self, unix: i64) -> Result<()> {
+        self.set_setting(SYNC_SUBS_SINCE, &unix.to_string())
+    }
+
+    pub fn sync_actions_since(&self) -> Result<i64> {
+        Ok(self
+            .setting(SYNC_ACTIONS_SINCE)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_sync_actions_since(&self, unix: i64) -> Result<()> {
+        self.set_setting(SYNC_ACTIONS_SINCE, &unix.to_string())
+    }
+
+    pub fn sync_cursor(&self) -> Result<SyncCursor> {
+        let last_unix = self
+            .setting(SYNC_LAST_UNIX)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let error = self.setting(SYNC_LAST_ERROR)?.unwrap_or_default();
+        let failure_seen = self.setting(SYNC_FAILURE_SEEN)?.as_deref() == Some("1");
+        Ok(SyncCursor {
+            last_unix,
+            error,
+            failure_seen,
+        })
+    }
+
+    pub fn set_sync_cursor(&self, last_unix: i64, error: &str, failure_seen: bool) -> Result<()> {
+        self.set_setting(SYNC_LAST_UNIX, &last_unix.to_string())?;
+        self.set_setting(SYNC_LAST_ERROR, error)?;
+        self.set_setting(SYNC_FAILURE_SEEN, if failure_seen { "1" } else { "0" })
+    }
+
+    /// Queue a PLAY action when an account is configured. One row per episode;
+    /// a later note replaces the earlier one.
+    pub fn note_play(&self, episode_id: i64, kind: PlayNote) -> Result<()> {
+        if self.sync_account()?.is_none() {
+            return Ok(());
+        }
+        let Some(episode) = self.episode(episode_id)? else {
+            return Ok(());
+        };
+        if episode.audio_url.is_empty() {
+            return Ok(());
+        }
+        let Some(show) = self.show(episode.show_id)? else {
+            return Ok(());
+        };
+        let total_known = crate::sync::whole_secs(episode.duration_ms.unwrap_or(0));
+        let (position, total) = match kind {
+            PlayNote::Position => (crate::sync::whole_secs(episode.position_ms), total_known),
+            PlayNote::Played => {
+                if total_known > 0 {
+                    (total_known, total_known)
+                } else {
+                    // No duration yet. 1/1 is the whole episode, so the other
+                    // app's played rule still trips.
+                    (1, 1)
+                }
+            }
+            PlayNote::Unplayed => (0, total_known),
+        };
+        let now = unix_now();
+        let stamp = crate::sync::format_action_timestamp(now);
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sync_pending_actions \
+             (episode_id, episode_url, guid, podcast, position, started, total, \
+              timestamp, timestamp_unix, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8) \
+             ON CONFLICT(episode_id) DO UPDATE SET \
+               episode_url = excluded.episode_url, \
+               guid = excluded.guid, \
+               podcast = excluded.podcast, \
+               position = excluded.position, \
+               started = excluded.started, \
+               total = excluded.total, \
+               timestamp = excluded.timestamp, \
+               timestamp_unix = excluded.timestamp_unix, \
+               updated_at = excluded.updated_at",
+            params![
+                episode_id,
+                episode.audio_url,
+                episode.guid,
+                show.feed_url,
+                position,
+                total,
+                stamp,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn pending_subs(&self) -> Result<Vec<PendingSub>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT feed_url, op, created_at FROM sync_pending_subs ORDER BY created_at, feed_url",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (feed_url, op, created_at) = row.map_err(|e| e.to_string())?;
+            let Some(op) = SubOp::parse(&op) else {
+                continue;
+            };
+            out.push(PendingSub {
+                feed_url,
+                op,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn pending_actions(&self) -> Result<Vec<PendingAction>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT episode_id, episode_url, guid, podcast, position, started, total, \
+                 timestamp, timestamp_unix, updated_at FROM sync_pending_actions \
+                 ORDER BY updated_at, episode_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PendingAction {
+                    episode_id: row.get(0)?,
+                    episode_url: row.get(1)?,
+                    guid: row.get(2)?,
+                    podcast: row.get(3)?,
+                    position: row.get(4)?,
+                    started: row.get(5)?,
+                    total: row.get(6)?,
+                    timestamp: row.get(7)?,
+                    timestamp_unix: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drop a pending row only if it is still the one that was pushed.
+    pub fn ack_pending_sub(&self, feed_url: &str, created_at: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM sync_pending_subs WHERE feed_url = ?1 AND created_at = ?2",
+            params![feed_url, created_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn ack_pending_action(&self, episode_id: i64, updated_at: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM sync_pending_actions WHERE episode_id = ?1 AND updated_at = ?2",
+            params![episode_id, updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn queue_sub(&self, feed_url: &str, op: SubOp) -> Result<()> {
+        if feed_url.is_empty() || self.sync_account()?.is_none() {
+            return Ok(());
+        }
+        let existing = {
+            let conn = self.lock();
+            let value: Option<String> = conn
+                .query_row(
+                    "SELECT op FROM sync_pending_subs WHERE feed_url = ?1",
+                    params![feed_url],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            value.and_then(|op| SubOp::parse(&op))
+        };
+        let conn = self.lock();
+        match coalesce_sub(existing, op) {
+            None => {
+                conn.execute(
+                    "DELETE FROM sync_pending_subs WHERE feed_url = ?1",
+                    params![feed_url],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Some(next) => {
+                conn.execute(
+                    "INSERT INTO sync_pending_subs (feed_url, op, created_at) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(feed_url) DO UPDATE SET \
+                       op = excluded.op, created_at = excluded.created_at",
+                    params![feed_url, next.as_str(), unix_now()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold a server-side unsubscribe until this show is no longer playing.
+    pub fn defer_unsub(&self, show_id: i64, feed_url: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sync_deferred_unsub (show_id, feed_url) VALUES (?1, ?2) \
+             ON CONFLICT(show_id) DO UPDATE SET feed_url = excluded.feed_url",
+            params![show_id, feed_url],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn deferred_unsubs(&self) -> Result<Vec<(i64, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT show_id, feed_url FROM sync_deferred_unsub ORDER BY show_id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn episode_sync_rows(&self) -> Result<Vec<EpisodeSyncRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.id, e.show_id, e.guid, e.audio_url, s.feed_url, e.position_ms, \
+                 e.duration_ms, e.played, e.position_updated_at \
+                 FROM episodes e JOIN shows s ON s.id = e.show_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(EpisodeSyncRow {
+                    id: row.get(0)?,
+                    show_id: row.get(1)?,
+                    guid: row.get(2)?,
+                    audio_url: row.get(3)?,
+                    feed_url: row.get(4)?,
+                    position_ms: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    played: row.get::<_, i64>(7)? != 0,
+                    updated_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Write a remote play position. Does not touch `playback_state`, so it
+    /// cannot start or move the episode loaded in the player.
+    pub fn apply_remote_play(
+        &self,
+        episode_id: i64,
+        position_ms: i64,
+        played: bool,
+        updated_at: i64,
+        duration_ms: i64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE episodes SET position_ms = ?1, played = ?2, position_updated_at = ?3, \
+             duration_ms = CASE \
+               WHEN (duration_ms IS NULL OR duration_ms = 0) AND ?4 > 0 THEN ?4 \
+               ELSE duration_ms END \
+             WHERE id = ?5",
+            params![
+                position_ms.max(0),
+                i64::from(played),
+                updated_at,
+                duration_ms,
+                episode_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn insert_remote_action(&self, action: &StoredRemote) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_remote_actions \
+             (podcast, episode, guid, action, timestamp, timestamp_unix, position, started, total) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                action.podcast,
+                action.episode,
+                action.guid,
+                action.action,
+                action.timestamp,
+                action.timestamp_unix,
+                action.position,
+                action.started,
+                action.total,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remote_actions(&self) -> Result<Vec<StoredRemote>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, podcast, episode, guid, action, timestamp, timestamp_unix, \
+                 position, started, total FROM sync_remote_actions \
+                 ORDER BY timestamp_unix, id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(StoredRemote {
+                    id: row.get(0)?,
+                    podcast: row.get(1)?,
+                    episode: row.get(2)?,
+                    guid: row.get(3)?,
+                    action: row.get(4)?,
+                    timestamp: row.get(5)?,
+                    timestamp_unix: row.get(6)?,
+                    position: row.get(7)?,
+                    started: row.get(8)?,
+                    total: row.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_remote_action(&self, id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM sync_remote_actions WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_remote_for_feed(&self, feed_url: &str) -> Result<()> {
+        let ids: Vec<i64> = self
+            .remote_actions()?
+            .into_iter()
+            .filter(|row| {
+                row.podcast == feed_url || crate::sync::urls_match(&row.podcast, feed_url)
+            })
+            .map(|row| row.id)
+            .collect();
+        let conn = self.lock();
+        for id in ids {
+            conn.execute("DELETE FROM sync_remote_actions WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn trim_remote_actions(&self) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM sync_remote_actions WHERE id IN ( \
+               SELECT id FROM sync_remote_actions \
+               ORDER BY timestamp_unix ASC, id ASC \
+               LIMIT MAX(0, (SELECT COUNT(*) FROM sync_remote_actions) - ?1) \
+             )",
+            params![REMOTE_ACTION_CAP],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn query_episodes(&self, sql: &str, args: &[i64]) -> Result<Vec<Episode>> {
         self.query_mapped(sql, args, map_episode)
     }
@@ -1053,6 +1716,40 @@ fn migrate(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_pending_subs (
+            feed_url TEXT PRIMARY KEY,
+            op TEXT NOT NULL CHECK (op IN ('add', 'remove')),
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_pending_actions (
+            episode_id INTEGER PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
+            episode_url TEXT NOT NULL,
+            guid TEXT NOT NULL DEFAULT '',
+            podcast TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            started INTEGER NOT NULL,
+            total INTEGER NOT NULL,
+            timestamp TEXT NOT NULL,
+            timestamp_unix INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_remote_actions (
+            id INTEGER PRIMARY KEY,
+            podcast TEXT NOT NULL,
+            episode TEXT NOT NULL,
+            guid TEXT NOT NULL DEFAULT '',
+            action TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            timestamp_unix INTEGER NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            started INTEGER NOT NULL DEFAULT 0,
+            total INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (podcast, episode, guid, timestamp_unix, action)
+        );
+        CREATE TABLE IF NOT EXISTS sync_deferred_unsub (
+            show_id INTEGER PRIMARY KEY,
+            feed_url TEXT NOT NULL
         );
         INSERT OR IGNORE INTO playback_state (id) VALUES (1);
         ",

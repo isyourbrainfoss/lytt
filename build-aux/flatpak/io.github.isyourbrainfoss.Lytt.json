@@ -15,7 +15,8 @@
     "--socket=pulseaudio",
     "--device=dri",
     "--own-name=org.mpris.MediaPlayer2.Lytt",
-    "--own-name=org.mpris.MediaPlayer2.Lytt.*"
+    "--own-name=org.mpris.MediaPlayer2.Lytt.*",
+    "--talk-name=org.freedesktop.secrets"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",

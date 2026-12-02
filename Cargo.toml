@@ -22,6 +22,10 @@ serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 quick-xml = "0.37"
 ureq = "2.12"
+# Secret Service / portal keyring. async-std uses async-io, the same reactor
+# as zbus, so the app does not pull a Tokio runtime. Calls block on a worker.
+oo7 = { version = "0.5.0", default-features = false, features = ["async-std", "native_crypto"] }
+async-io = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 gtk = { package = "gtk4", version = "0.10", features = ["v4_12"], optional = true }
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"], optional = true }
