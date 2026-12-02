@@ -13,7 +13,7 @@ use lytt::net;
 use lytt::opml;
 use lytt::playback::{self, Transport};
 use lytt::player::{Event, Player, SinkPref};
-use lytt::store::Store;
+use lytt::store::{PlayNote, Store};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -22,7 +22,7 @@ use std::os::unix::net::UnixStream;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VIEWS: &[(&str, &str, &str, &str)] = &[
     (
@@ -88,6 +88,9 @@ enum Work {
         title: String,
         result: std::result::Result<usize, String>,
     },
+    LoginDone(std::result::Result<(), String>),
+    LogoutDone(std::result::Result<(), String>),
+    SyncDone(lytt::sync::SyncReport),
 }
 
 /// The episode details page, refilled when the episode changes.
@@ -123,6 +126,12 @@ const STARTUP_REFRESH_DELAY: Duration = Duration::from_secs(2);
 /// Shows refreshed more recently than this are skipped at startup.
 const STARTUP_REFRESH_AGE: Duration = Duration::from_secs(30 * 60);
 const PERIODIC_REFRESH: Duration = Duration::from_secs(2 * 60 * 60);
+/// Full sync after the first frame. Later than the feed refresh so the two
+/// workers are not always stacked on the same second.
+const STARTUP_SYNC_DELAY: Duration = Duration::from_secs(5);
+/// Push pending plays after pause, stop, or a settled seek. One-shot.
+const SYNC_PUSH_DELAY: Duration = Duration::from_secs(10);
+const SEEK_NOTE_DELAY: Duration = Duration::from_secs(2);
 
 struct PlayState {
     episode: Option<Episode>,
@@ -262,6 +271,15 @@ pub struct Window {
     quiet_refresh: RefCell<HashSet<i64>>,
     /// Re-entry guard so a sidebar select inside `show_view` is not traced twice.
     in_show_view: Cell<bool>,
+    /// One-shot push after pause or a settled seek. Not a repeating timer.
+    sync_push: RefCell<Option<glib::SourceId>>,
+    seek_note: RefCell<Option<glib::SourceId>>,
+    sync_running: Cell<bool>,
+    auth_busy: Cell<bool>,
+    sync_group: RefCell<Option<adw::PreferencesGroup>>,
+    sync_rows: RefCell<Vec<gtk::Widget>>,
+    sync_form_gen: Cell<u64>,
+    sync_form_error: RefCell<String>,
 }
 
 impl Window {
@@ -479,6 +497,14 @@ impl Window {
             refresh_errors: RefCell::new(std::collections::HashMap::new()),
             quiet_refresh: RefCell::new(HashSet::new()),
             in_show_view: Cell::new(false),
+            sync_push: RefCell::new(None),
+            seek_note: RefCell::new(None),
+            sync_running: Cell::new(false),
+            auth_busy: Cell::new(false),
+            sync_group: RefCell::new(None),
+            sync_rows: RefCell::new(Vec::new()),
+            sync_form_gen: Cell::new(0),
+            sync_form_error: RefCell::new(String::new()),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.bind_virtual(&this.continue_list, false);
@@ -607,7 +633,21 @@ impl Window {
                 let this = self.rc();
                 glib::timeout_add_local(PERIODIC_REFRESH, move || {
                     this.refresh_stale(PERIODIC_REFRESH - Duration::from_secs(600));
+                    this.start_sync(false, false);
                     glib::ControlFlow::Continue
+                });
+                let this = self.rc();
+                glib::timeout_add_local_once(STARTUP_SYNC_DELAY, move || {
+                    this.start_sync(false, false);
+                });
+            }
+        }
+        if !crate::interact::bench() && std::env::var_os("LYTT_OPEN_PREFERENCES").is_some() {
+            self.preferences();
+            if std::env::var("LYTT_OPEN_PREFERENCES").ok().as_deref() == Some("quit") {
+                let app = self.app.clone();
+                glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                    app.quit();
                 });
             }
         }
@@ -928,6 +968,9 @@ impl Window {
 
     fn audio_play(&self) {
         self.thaw_sleep();
+        // Resuming cancels a push that was waiting on the pause. The pending
+        // row stays and goes out on the next pause, or on the two-hour sync.
+        cancel_source(&self.sync_push);
         if let Some(player) = self.player.borrow().as_ref() {
             player.play();
         }
@@ -1891,6 +1934,8 @@ impl Window {
             self.toast(&err);
             return;
         }
+        cancel_source(&self.seek_note);
+        self.arm_sync_push();
         let current = self.play.borrow().episode.as_ref().map(|e| e.id) == Some(id);
         if current {
             if let Some(episode) = self.play.borrow_mut().episode.as_mut() {
@@ -1912,7 +1957,11 @@ impl Window {
     fn mark_show_played(&self, show_id: i64) {
         match self.store.mark_show_played(show_id) {
             Ok(0) => self.toast("Everything here is already played"),
-            Ok(count) => self.toast(&format!("Marked {count} episodes as played")),
+            Ok(count) => {
+                self.toast(&format!("Marked {count} episodes as played"));
+                cancel_source(&self.seek_note);
+                self.arm_sync_push();
+            }
             Err(err) => self.toast(&err),
         }
         self.update_show_page(show_id);
@@ -2385,6 +2434,8 @@ impl Window {
     fn user_pause(&self) {
         self.audio_pause();
         self.flush_position();
+        self.flush_play_note();
+        self.arm_sync_push();
         self.sync_inhibit();
         self.refresh_chrome();
         self.publish_mpris(false);
@@ -2395,6 +2446,10 @@ impl Window {
     fn user_stop(&self) {
         self.audio_pause();
         self.seek_to(0);
+        // Stop seeks to 0. That position is what the other apps receive, so a
+        // remote device can treat the episode as not started.
+        self.flush_play_note();
+        self.arm_sync_push();
         self.sync_inhibit();
     }
 
@@ -2419,6 +2474,7 @@ impl Window {
         let _ = self.store.save_position(episode.id, ms, from_queue, speed);
         self.refresh_chrome();
         self.publish_mpris(true);
+        self.schedule_seek_note();
     }
 
     fn skip(&self, delta_ms: i64) {
@@ -2702,6 +2758,9 @@ impl Window {
         let _ = self
             .store
             .record(episode.id, Transport::End, from_queue, speed);
+        cancel_source(&self.seek_note);
+        let _ = self.store.note_play(episode.id, PlayNote::Played);
+        self.arm_sync_push();
         self.audio_pause();
         self.play.borrow_mut().sleep_at_end = false;
         self.clear_sleep_label();
@@ -2923,6 +2982,13 @@ impl Window {
             }
         }
         self.update_show_page(id);
+        let loaded = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id);
+        let _ = lytt::sync::retry_unmatched(&self.store, loaded);
     }
 
     /// Refill the open show page if it is the show `id`.
@@ -3306,11 +3372,337 @@ impl Window {
         pop.popup();
     }
 
+    fn install_sync_group(&self, page: &adw::PreferencesPage) {
+        let group = adw::PreferencesGroup::new();
+        group.set_title("Sync");
+        group.set_description(Some(
+            "Nextcloud GPodder Sync: subscriptions and positions, shared with AntennaPod and Kasts",
+        ));
+        page.add(&group);
+        let form_gen = self.sync_form_gen.get().wrapping_add(1);
+        self.sync_form_gen.set(form_gen);
+        *self.sync_group.borrow_mut() = Some(group);
+        self.fill_sync_form();
+    }
+
+    fn fill_sync_form(&self) {
+        let Some(group) = self.sync_group.borrow().clone() else {
+            return;
+        };
+        for row in self.sync_rows.borrow_mut().drain(..) {
+            group.remove(&row);
+        }
+        if self.auth_busy.get() {
+            let row = adw::ActionRow::new();
+            row.set_title("Contacting Nextcloud…");
+            let spinner = gtk::Spinner::new();
+            spinner.start();
+            row.add_suffix(&spinner);
+            self.add_sync_row(&group, &row);
+            return;
+        }
+        match self.store.sync_account() {
+            Ok(Some(account)) => self.fill_sync_logged_in(&group, &account),
+            _ => self.fill_sync_logged_out(&group),
+        }
+    }
+
+    fn fill_sync_logged_out(&self, group: &adw::PreferencesGroup) {
+        let server = adw::EntryRow::builder().title("Server").build();
+        server.set_tooltip_text(Some("For example, cloud.example.com"));
+        let username = adw::EntryRow::builder().title("Username").build();
+        let password = adw::PasswordEntryRow::builder()
+            .title("App password")
+            .build();
+        let error_text = self.sync_form_error.borrow().clone();
+        let error = gtk::Label::new(Some(&error_text));
+        error.set_wrap(true);
+        error.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        error.set_xalign(0.0);
+        error.set_max_width_chars(28);
+        error.add_css_class("caption");
+        error.add_css_class("error");
+        error.set_visible(!error_text.is_empty());
+        let button = gtk::Button::with_label("Log in");
+        button.add_css_class("suggested-action");
+        button.set_hexpand(true);
+        let this = self.rc();
+        let server_row = server.clone();
+        let username_row = username.clone();
+        let password_row = password.clone();
+        button.connect_clicked(move |_| {
+            this.submit_login(
+                server_row.text().to_string(),
+                username_row.text().to_string(),
+                password_row.text().to_string(),
+            );
+        });
+        self.add_sync_row(group, &server);
+        self.add_sync_row(group, &username);
+        self.add_sync_row(group, &password);
+        self.add_sync_row(group, &error);
+        self.add_sync_row(group, &button);
+    }
+
+    fn fill_sync_logged_in(
+        &self,
+        group: &adw::PreferencesGroup,
+        account: &lytt::store::SyncAccount,
+    ) {
+        let cursor = self.store.sync_cursor().unwrap_or(lytt::store::SyncCursor {
+            last_unix: 0,
+            error: String::new(),
+            failure_seen: false,
+        });
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let row = adw::ActionRow::new();
+        row.set_title(&lytt::sync::account_title(
+            &account.username,
+            &account.server,
+        ));
+        row.set_subtitle(&lytt::sync::status_subtitle(&cursor, now));
+        row.set_title_lines(2);
+        row.set_subtitle_lines(4);
+        let sync_now = gtk::Button::with_label("Sync now");
+        sync_now.add_css_class("suggested-action");
+        sync_now.set_hexpand(true);
+        let this = self.rc();
+        sync_now.connect_clicked(move |_| this.start_sync(false, true));
+        let logout = gtk::Button::with_label("Log out");
+        logout.add_css_class("destructive-action");
+        logout.set_hexpand(true);
+        let this = self.rc();
+        logout.connect_clicked(move |_| this.submit_logout());
+        self.add_sync_row(group, &row);
+        self.add_sync_row(group, &sync_now);
+        self.add_sync_row(group, &logout);
+    }
+
+    fn add_sync_row(&self, group: &adw::PreferencesGroup, widget: &impl IsA<gtk::Widget>) {
+        group.add(widget);
+        self.sync_rows.borrow_mut().push(widget.clone().upcast());
+    }
+
+    fn submit_login(&self, server: String, username: String, password: String) {
+        if self.sync_running.get() {
+            self.toast("Sync already running");
+            return;
+        }
+        self.sync_form_error.borrow_mut().clear();
+        self.sync_running.set(true);
+        self.auth_busy.set(true);
+        self.fill_sync_form();
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let result = lytt::sync::login(&store, &server, &username, &password);
+            let _ = tx.send(Work::LoginDone(result));
+        });
+    }
+
+    fn submit_logout(&self) {
+        if self.sync_running.get() {
+            self.toast("Sync already running");
+            return;
+        }
+        self.sync_running.set(true);
+        self.auth_busy.set(true);
+        self.fill_sync_form();
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let result = lytt::sync::logout(&store);
+            let _ = tx.send(Work::LogoutDone(result));
+        });
+    }
+
+    fn start_sync(&self, push_only: bool, user_initiated: bool) {
+        if crate::interact::bench() || self.capture.get() {
+            return;
+        }
+        if self.store.sync_account().ok().flatten().is_none() {
+            if user_initiated {
+                self.toast("Log in to Nextcloud first");
+            }
+            return;
+        }
+        if push_only && !self.sync_push_pending() {
+            return;
+        }
+        if self.sync_running.get() {
+            if push_only {
+                self.arm_sync_push();
+            } else if user_initiated {
+                self.toast("Sync already running");
+            }
+            return;
+        }
+        self.sync_running.set(true);
+        let loaded = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id);
+        let playing = if self.audio_playing() {
+            self.play
+                .borrow()
+                .episode
+                .as_ref()
+                .map(|episode| episode.show_id)
+        } else {
+            None
+        };
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let report = lytt::sync::run(
+                &store,
+                lytt::sync::SyncOptions {
+                    password: None,
+                    push_only,
+                    user_initiated,
+                    loaded_episode_id: loaded,
+                    playing_show_id: playing,
+                },
+            );
+            let _ = tx.send(Work::SyncDone(report));
+        });
+    }
+
+    fn sync_push_pending(&self) -> bool {
+        self.store
+            .pending_subs()
+            .ok()
+            .is_some_and(|rows| !rows.is_empty())
+            || self
+                .store
+                .pending_actions()
+                .ok()
+                .is_some_and(|rows| !rows.is_empty())
+            || self
+                .store
+                .deferred_unsubs()
+                .ok()
+                .is_some_and(|rows| !rows.is_empty())
+    }
+
+    fn arm_sync_push(&self) {
+        cancel_source(&self.sync_push);
+        if self.store.sync_account().ok().flatten().is_none() {
+            return;
+        }
+        let this = self.rc();
+        let id = glib::timeout_add_local_once(SYNC_PUSH_DELAY, move || {
+            this.sync_push.borrow_mut().take();
+            this.start_sync(true, false);
+        });
+        *self.sync_push.borrow_mut() = Some(id);
+    }
+
+    fn schedule_seek_note(&self) {
+        cancel_source(&self.seek_note);
+        let this = self.rc();
+        let id = glib::timeout_add_local_once(SEEK_NOTE_DELAY, move || {
+            this.seek_note.borrow_mut().take();
+            this.note_loaded_position();
+            if !this.audio_playing() {
+                this.arm_sync_push();
+            }
+        });
+        *self.seek_note.borrow_mut() = Some(id);
+    }
+
+    fn flush_play_note(&self) {
+        cancel_source(&self.seek_note);
+        self.note_loaded_position();
+    }
+
+    fn note_loaded_position(&self) {
+        let Some(id) = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id)
+        else {
+            return;
+        };
+        let _ = self.store.note_play(id, PlayNote::Position);
+    }
+
+    /// Returns whether Continue, New, or the show list should be reloaded.
+    fn finish_sync(&self, report: lytt::sync::SyncReport) -> bool {
+        self.sync_running.set(false);
+        if report.busy && report.push_only {
+            self.arm_sync_push();
+        }
+        let loaded = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id);
+        let mut lists =
+            report.lists_changed || !report.added.is_empty() || !report.removed_show_ids.is_empty();
+        if lytt::sync::retry_unmatched(&self.store, loaded).unwrap_or(false) {
+            lists = true;
+        }
+        for id in &report.removed_show_ids {
+            self.drop_removed_show(*id);
+        }
+        for (id, url) in &report.added {
+            self.quiet_refresh.borrow_mut().insert(*id);
+            self.refresh_show(*id, url.clone(), url.clone());
+        }
+        if report.notify && !report.message.is_empty() {
+            self.toast(&report.message);
+        }
+        self.fill_sync_form();
+        lists
+    }
+
+    fn drop_removed_show(&self, show_id: i64) {
+        let current = self
+            .play
+            .borrow()
+            .episode
+            .as_ref()
+            .is_some_and(|episode| episode.show_id == show_id);
+        if current {
+            if let Some(player) = self.player.borrow().as_ref() {
+                player.stop();
+            }
+            {
+                let mut play = self.play.borrow_mut();
+                play.episode = None;
+                play.from_queue = false;
+                play.shown_position = 0;
+            }
+            self.buffering.set(false);
+            self.sync_inhibit();
+            self.publish_mpris(false);
+            self.refresh_chrome();
+        }
+        let open = self.show_page.borrow().as_ref().map(|page| page.id);
+        let details_gone = self
+            .details
+            .borrow()
+            .as_ref()
+            .is_some_and(|page| self.store.episode(page.id).ok().flatten().is_none());
+        if open == Some(show_id) || current || details_gone {
+            self.nav.pop_to_tag("library");
+        }
+    }
+
     fn preferences(&self) {
         let dialog = adw::Dialog::new();
         dialog.set_title("Preferences");
         dialog.set_content_width(380);
-        dialog.set_content_height(420);
+        dialog.set_content_height(560);
         let header = adw::HeaderBar::new();
         let page = adw::PreferencesPage::new();
         let group = adw::PreferencesGroup::new();
@@ -3371,6 +3763,7 @@ impl Window {
         });
         offline.add(&keep);
         page.add(&offline);
+        self.install_sync_group(&page);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&page));
@@ -3389,6 +3782,14 @@ impl Window {
                 &((spin.value() as i64) * 1000).to_string(),
             );
             this.refresh_skip_labels();
+        });
+        let this = self.rc();
+        let form_gen = self.sync_form_gen.get();
+        dialog.connect_closed(move |_| {
+            if this.sync_form_gen.get() == form_gen {
+                this.sync_rows.borrow_mut().clear();
+                *this.sync_group.borrow_mut() = None;
+            }
         });
         dialog.present(Some(&self.win));
     }
@@ -3718,6 +4119,37 @@ impl Window {
                         self.fill_chapters();
                     }
                     details = true;
+                }
+                Work::LoginDone(result) => {
+                    self.sync_running.set(false);
+                    self.auth_busy.set(false);
+                    match result {
+                        Ok(()) => {
+                            self.sync_form_error.borrow_mut().clear();
+                            self.fill_sync_form();
+                            self.start_sync(false, true);
+                        }
+                        Err(err) => {
+                            *self.sync_form_error.borrow_mut() = err.clone();
+                            self.fill_sync_form();
+                            self.toast(&err);
+                        }
+                    }
+                }
+                Work::LogoutDone(result) => {
+                    self.sync_running.set(false);
+                    self.auth_busy.set(false);
+                    self.sync_form_error.borrow_mut().clear();
+                    self.fill_sync_form();
+                    self.toast("Logged out. Podcasts on this device stay.");
+                    if let Err(err) = result {
+                        self.toast(&err);
+                    }
+                }
+                Work::SyncDone(report) => {
+                    if self.finish_sync(report) {
+                        reload = true;
+                    }
                 }
             }
         }
