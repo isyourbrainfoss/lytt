@@ -6,7 +6,7 @@ The app was called Podcast GTK during development. Entries below the rename entr
 
 This app has not been run on a phone. Meson and the screenshot harness were not run on this desk: `meson`, `ninja`, `xvfb-run` and `weston` are not installed, and `pacman` needs a password that was not available.
 
-## 2026-12-02 — Nextcloud GPodder Sync
+## 0.1.6 (2026-12-02) — Nextcloud GPodder Sync
 
 ### What
 

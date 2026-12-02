@@ -55,6 +55,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.6" date="2026-12-02">
+      <description>
+        <p>Sync with Nextcloud:</p>
+        <ul>
+          <li>Preferences → Sync logs in to the Nextcloud app GPodder Sync with an app password, kept in the keyring</li>
+          <li>Subscriptions and listening positions follow you between devices, and work with AntennaPod and Kasts</li>
+          <li>Sync runs at start, after you pause, with the two-hourly feed refresh, and from Sync now</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.5" date="2026-12-02">
       <description>
         <p>The developer name in software centres and on the About page is isyourbrainfoss.</p>
