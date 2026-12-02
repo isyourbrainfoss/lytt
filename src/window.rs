@@ -3494,13 +3494,13 @@ impl Window {
         let about = adw::AboutWindow::builder()
             .application_name("Lytt")
             .application_icon("io.github.isyourbrainfoss.Lytt")
-            .developer_name("Isyour Brainfoss")
+            .developer_name("isyourbrainfoss")
             .version(env!("CARGO_PKG_VERSION"))
             .license_type(gtk::License::Gpl30)
             .comments("Remembers the episode and the position, and keeps a listening queue. The blurred Now playing backdrop is inspired by Gelly.")
             .website("https://github.com/isyourbrainfoss/lytt")
             .issue_url("https://github.com/isyourbrainfoss/lytt/issues")
-            .copyright("© 2026 Isyour Brainfoss")
+            .copyright("© 2026 isyourbrainfoss")
             .transient_for(&self.win)
             .build();
         about.present();
