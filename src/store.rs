@@ -82,6 +82,9 @@ pub struct PendingAction {
     pub updated_at: i64,
 }
 
+/// Most played/in-progress episodes offered on a device's first sync.
+const BOOTSTRAP_ACTION_CAP: i64 = 2000;
+
 /// Why a play action is being queued. `Played` sends position = duration so
 /// other apps treat it as finished. `Unplayed` sends position 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,8 +577,10 @@ impl Store {
             .map_err(|e| e.to_string())?;
             ids
         };
-        for id in &ids {
-            self.note_play(*id, PlayNote::Played)?;
+        if !ids.is_empty() && self.sync_account()?.is_some() {
+            // One statement, not one write per episode: a show can have
+            // thousands, and this runs on the GTK thread.
+            self.queue_played_actions(show_id)?;
         }
         Ok(ids.len())
     }
@@ -1208,6 +1213,62 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Pending PLAY (position = total) for every played episode of a show,
+    /// in one statement. Used after "mark all played".
+    fn queue_played_actions(&self, show_id: i64) -> Result<()> {
+        let now = unix_now();
+        let stamp = crate::sync::format_action_timestamp(now);
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO sync_pending_actions \
+             (episode_id, episode_url, guid, podcast, position, started, total, \
+              timestamp, timestamp_unix, updated_at) \
+             SELECT e.id, e.audio_url, e.guid, s.feed_url, \
+               MAX(COALESCE(e.duration_ms, 0) / 1000, 1), 0, \
+               MAX(COALESCE(e.duration_ms, 0) / 1000, 1), ?1, ?2, ?2 \
+             FROM episodes e JOIN shows s ON s.id = e.show_id \
+             WHERE e.show_id = ?3 AND e.played = 1 AND e.audio_url != '' \
+             ON CONFLICT(episode_id) DO UPDATE SET \
+               position = excluded.position, started = 0, total = excluded.total, \
+               timestamp = excluded.timestamp, timestamp_unix = excluded.timestamp_unix, \
+               updated_at = excluded.updated_at",
+            params![stamp, now, show_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// First sync on this device: offer what was listened to before sync was
+    /// set up, with the time it happened, so a newer position elsewhere still
+    /// wins. In-progress episodes, plus the most recent played ones (capped).
+    /// Rows already pending are left alone.
+    pub fn queue_existing_progress(&self) -> Result<usize> {
+        let conn = self.lock();
+        let count = conn
+            .execute(
+                "INSERT INTO sync_pending_actions \
+                 (episode_id, episode_url, guid, podcast, position, started, total, \
+                  timestamp, timestamp_unix, updated_at) \
+                 SELECT id, audio_url, guid, feed_url, pos, 0, tot, \
+                   strftime('%Y-%m-%dT%H:%M:%S', at, 'unixepoch'), at, at FROM ( \
+                   SELECT e.id AS id, e.audio_url AS audio_url, e.guid AS guid, \
+                     s.feed_url AS feed_url, e.position_updated_at AS at, \
+                     CASE WHEN e.played = 1 THEN MAX(COALESCE(e.duration_ms, 0) / 1000, 1) \
+                          ELSE e.position_ms / 1000 END AS pos, \
+                     CASE WHEN e.played = 1 THEN MAX(COALESCE(e.duration_ms, 0) / 1000, 1) \
+                          ELSE COALESCE(e.duration_ms, 0) / 1000 END AS tot \
+                   FROM episodes e JOIN shows s ON s.id = e.show_id \
+                   WHERE e.audio_url != '' AND e.position_updated_at > 0 \
+                     AND ((e.played = 0 AND e.position_ms >= 1000) OR e.played = 1) \
+                   ORDER BY e.position_updated_at DESC LIMIT ?1 \
+                 ) WHERE true \
+                 ON CONFLICT(episode_id) DO NOTHING",
+                params![BOOTSTRAP_ACTION_CAP],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count)
     }
 
     pub fn pending_subs(&self) -> Result<Vec<PendingSub>> {
@@ -2361,6 +2422,48 @@ mod tests {
             .unwrap();
         let eps = store.episodes_for_show(show).unwrap();
         (store, show, eps)
+    }
+
+    #[test]
+    fn first_sync_offers_earlier_progress_once() {
+        let (store, show, eps) = store_with_show("sync-boot", 4);
+        store.save_position(eps[0].id, 125_400, false, 1.0).unwrap();
+        store.mark_played(eps[1].id, true).unwrap();
+        // Nothing is queued while logged out.
+        assert!(store.pending_actions().unwrap().is_empty());
+        store
+            .set_sync_account("https://cloud.example.com", "kristian")
+            .unwrap();
+        assert_eq!(store.queue_existing_progress().unwrap(), 2);
+        let pending = store.pending_actions().unwrap();
+        let in_progress = pending.iter().find(|a| a.episode_id == eps[0].id).unwrap();
+        assert_eq!((in_progress.position, in_progress.total), (125, 3600));
+        let at = store
+            .episode_sync_rows()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == eps[0].id)
+            .unwrap()
+            .updated_at;
+        assert!(at > 0);
+        assert_eq!(in_progress.timestamp_unix, at);
+        assert_eq!(
+            in_progress.timestamp,
+            crate::sync::format_action_timestamp(at)
+        );
+        let played = pending.iter().find(|a| a.episode_id == eps[1].id).unwrap();
+        assert_eq!((played.position, played.total), (3600, 3600));
+        assert_eq!(store.queue_existing_progress().unwrap(), 0);
+
+        // Mark all played queues every newly played episode in one go.
+        assert_eq!(store.mark_show_played(show).unwrap(), 3);
+        let pending = store.pending_actions().unwrap();
+        assert_eq!(pending.len(), 4);
+        assert!(
+            pending
+                .iter()
+                .all(|a| a.position == 3600 && a.total == 3600)
+        );
     }
 
     #[test]

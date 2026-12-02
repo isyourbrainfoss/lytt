@@ -598,6 +598,17 @@ fn run_locked(store: &Store, opts: &SyncOptions) -> SyncReport {
     if let Err(err) = push_subs(store, &client) {
         return fail(store, opts, err, Some(report));
     }
+    if !opts.push_only {
+        match store.sync_bootstrapped() {
+            Ok(false) => {
+                if let Err(err) = store.queue_existing_progress() {
+                    return fail(store, opts, err, Some(report));
+                }
+            }
+            Ok(true) => {}
+            Err(err) => return fail(store, opts, err, Some(report)),
+        }
+    }
     if let Err(err) = push_actions(store, &client) {
         return fail(store, opts, err, Some(report));
     }
