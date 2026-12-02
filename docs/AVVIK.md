@@ -211,6 +211,8 @@ The owner asked for a better name before installing on the phone, and for an exi
 - `src/mpris.rs`
 - `data/io.github.isyourbrainfoss.Lytt.desktop.in`
 - `data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in`
+- `src/window.rs`
+- `Cargo.toml`
 - `build-aux/flatpak/io.github.isyourbrainfoss.Lytt.json`
 - `.github/workflows/ci.yml`
 - `README.md`
@@ -790,7 +792,7 @@ Revert the `feat(ui): tappable show name ...` commits.
 
 ### What
 
-The AppStream `<developer>` name is `isyourbrainfoss` (lowercase), so Bazaar shows that under the app title. The developer id is unchanged: `io.github.isyourbrainfoss`. The About dialog in `src/window.rs` is unchanged.
+The AppStream `<developer>` name is `isyourbrainfoss` (lowercase), so Bazaar shows that under the app title. The developer id is unchanged: `io.github.isyourbrainfoss`. The About dialog in `src/window.rs` and the Cargo.toml authors use the same name.
 
 ### Why
 
@@ -799,6 +801,8 @@ The signed Flatpak repo's apps should all show the same developer name in Bazaar
 ### Files
 
 - `data/io.github.isyourbrainfoss.Lytt.metainfo.xml.in`
+- `src/window.rs`
+- `Cargo.toml`
 
 ### sha256
 
