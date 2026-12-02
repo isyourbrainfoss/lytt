@@ -747,3 +747,41 @@ After the change the visible covers arrived in about 8 s.
 
 Revert `perf(art): drop covers for rows scrolled past and load the newest first`.
 
+## Unreleased: tappable show name
+
+### What
+
+The show name opens the show page wherever it is shown as context:
+
+- episode rows in Continue, New and Downloads (own button after the
+  time and date; in the Queue it sits on its own line because the drag
+  handle leaves too little room);
+- the mini player (the title still opens Now playing, the show name
+  opens the show);
+- Now playing (a pill under the title, with a chevron) and the episode
+  details page (link with a chevron).
+
+On a show's own page the name is left out of the rows. From Now playing
+the page is closed first, so Back lands where the user was; a show that
+is already open further down the stack is returned to instead of being
+pushed again. Each name is a real button, so touch, Tab and Enter work;
+the row tap that opens the episode details is unchanged.
+
+Rows show the date without the year when it is this year ("2 Dec"), so
+the show name has room at 360 px. The Shows view has a "Find a podcast"
+button when it is empty.
+
+### Tap target sizes
+
+Details and Now playing: 44 px high. Rows, queue rows and the mini
+player: 30-34 px high (the full text width), because a 44 px target
+would make every row about 28 px taller or grow the player bar.
+
+### Files
+
+- `src/window.rs`, `src/model.rs`, `src/style.css`
+
+### Rollback
+
+Revert the `feat(ui): tappable show name ...` commits.
+
