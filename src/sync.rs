@@ -495,9 +495,13 @@ pub fn retry_unmatched(store: &Store, loaded_episode_id: Option<i64>) -> Result<
         return Ok(false);
     };
     let actions = store.remote_actions()?;
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    let mut rows = store.episode_sync_rows()?;
     let mut changed = false;
     for action in actions {
-        if consider_action(store, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
             changed = true;
         }
     }
@@ -842,9 +846,12 @@ fn pull_actions(
     loaded_episode_id: Option<i64>,
     report: &mut SyncReport,
 ) -> Result<(), String> {
+    // One read of the library per pass. A first sync can bring thousands of
+    // actions, and re-reading every episode for each one was quadratic.
+    let mut rows = store.episode_sync_rows()?;
     let stored = store.remote_actions()?;
     for action in stored {
-        if consider_action(store, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
             report.lists_changed = true;
         }
     }
@@ -860,8 +867,9 @@ fn pull_actions(
         .filter_map(stored_from_incoming)
         .collect();
     incoming.sort_by_key(|action| action.timestamp_unix);
+    let incoming = newest_per_episode(incoming);
     for action in incoming {
-        if consider_action(store, &action, loaded_episode_id)? == Effect::Applied {
+        if consider_action(store, &mut rows, &action, loaded_episode_id)? == Effect::Applied {
             report.lists_changed = true;
         }
     }
@@ -877,8 +885,34 @@ enum Effect {
     Dropped,
 }
 
+/// AntennaPod sends a PLAY on every pause, so one episode can have many
+/// actions. Only the newest per episode can win, so keep that one. Input must
+/// be sorted by timestamp; output keeps that order.
+fn newest_per_episode(actions: Vec<StoredRemote>) -> Vec<StoredRemote> {
+    let key = |action: &StoredRemote| {
+        if action.episode.is_empty() {
+            format!("guid:{}|{}", url_key(&action.podcast), action.guid)
+        } else {
+            format!("url:{}", url_key(&action.episode))
+        }
+    };
+    let mut last = std::collections::HashMap::new();
+    for (index, action) in actions.iter().enumerate() {
+        if is_play(&action.action) {
+            last.insert(key(action), index);
+        }
+    }
+    actions
+        .into_iter()
+        .enumerate()
+        .filter(|(index, action)| is_play(&action.action) && last.get(&key(action)) == Some(index))
+        .map(|(_, action)| action)
+        .collect()
+}
+
 fn consider_action(
     store: &Store,
+    rows: &mut [EpisodeSyncRow],
     action: &StoredRemote,
     loaded_episode_id: Option<i64>,
 ) -> Result<Effect, String> {
@@ -888,11 +922,13 @@ fn consider_action(
         }
         return Ok(Effect::Dropped);
     }
-    let rows = store.episode_sync_rows()?;
-    let Some(row) = match_episode(&rows, &action.podcast, &action.episode, &action.guid) else {
+    let Some(index) = match_episode(rows, &action.podcast, &action.episode, &action.guid)
+        .and_then(|row| rows.iter().position(|candidate| candidate.id == row.id))
+    else {
         hold_unmatched(store, action)?;
         return Ok(Effect::Held);
     };
+    let row = &mut rows[index];
     if Some(row.id) == loaded_episode_id {
         hold_unmatched(store, action)?;
         return Ok(Effect::Held);
@@ -931,6 +967,12 @@ fn consider_action(
                 action.timestamp_unix,
                 duration_ms,
             )?;
+            row.position_ms = position_ms;
+            row.played = played;
+            row.updated_at = action.timestamp_unix;
+            if duration_ms > 0 {
+                row.duration_ms = Some(duration_ms);
+            }
             if action.id > 0 {
                 store.delete_remote_action(action.id)?;
             }
@@ -1246,6 +1288,41 @@ fn empty_strings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remote(episode: &str, guid: &str, action: &str, at: i64) -> StoredRemote {
+        StoredRemote {
+            id: 0,
+            podcast: "https://feeds.example.com/a.xml".into(),
+            episode: episode.into(),
+            guid: guid.into(),
+            action: action.into(),
+            timestamp: format_action_timestamp(at),
+            timestamp_unix: at,
+            position: at,
+            started: 0,
+            total: 100,
+        }
+    }
+
+    #[test]
+    fn keeps_only_the_newest_play_per_episode() {
+        let kept = newest_per_episode(vec![
+            remote("https://cdn.example.com/1.mp3", "g1", "PLAY", 1),
+            remote("https://cdn.example.com/2.mp3", "g2", "PLAY", 2),
+            remote("http://cdn.example.com/1.mp3", "g1", "play", 3),
+            remote("https://cdn.example.com/2.mp3", "g2", "DOWNLOAD", 4),
+            remote("", "g3", "PLAY", 5),
+            remote("", "g3", "PLAY", 6),
+        ]);
+        let got: Vec<(String, i64)> = kept
+            .iter()
+            .map(|action| (action.guid.clone(), action.timestamp_unix))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("g2".into(), 2), ("g1".into(), 3), ("g3".into(), 6)]
+        );
+    }
     use crate::model::{ParsedEpisode, ParsedFeed};
     use crate::store::{PlayNote, coalesce_sub};
 
