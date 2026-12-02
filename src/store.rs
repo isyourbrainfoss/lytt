@@ -678,7 +678,12 @@ impl Store {
         let next = playback::apply_transport(head, action);
         let speed = playback::clamp_speed(speed);
         tx.execute(
-            "UPDATE episodes SET position_ms = ?1, played = ?2, position_updated_at = ?3 \
+            // The timestamp moves only when something changed. Sync compares
+            // it with other devices, and reopening the saved episode at
+            // startup must not make a stale position look new.
+            "UPDATE episodes SET position_ms = ?1, played = ?2, \
+             position_updated_at = CASE WHEN position_ms != ?1 OR played != ?2 \
+               THEN ?3 ELSE position_updated_at END \
              WHERE id = ?4",
             params![
                 next.position_ms,
@@ -2464,6 +2469,36 @@ mod tests {
                 .iter()
                 .all(|a| a.position == 3600 && a.total == 3600)
         );
+    }
+
+    #[test]
+    fn reopening_an_episode_keeps_its_position_time() {
+        let (store, _show, eps) = store_with_show("sync-reopen", 1);
+        let id = eps[0].id;
+        store.save_position(id, 60_000, false, 1.0).unwrap();
+        let stamp = |store: &Store| {
+            store
+                .episode_sync_rows()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == id)
+                .unwrap()
+                .updated_at
+        };
+        let conn_set = |at: i64| {
+            store
+                .lock()
+                .execute(
+                    "UPDATE episodes SET position_updated_at = ?1 WHERE id = ?2",
+                    params![at, id],
+                )
+                .unwrap();
+        };
+        conn_set(1_000);
+        store.record(id, Transport::Play, false, 1.0).unwrap();
+        assert_eq!(stamp(&store), 1_000, "a plain reopen is not a new position");
+        store.save_position(id, 61_000, false, 1.0).unwrap();
+        assert!(stamp(&store) > 1_000, "a moved position is new");
     }
 
     #[test]

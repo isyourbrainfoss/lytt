@@ -280,6 +280,9 @@ pub struct Window {
     sync_rows: RefCell<Vec<gtk::Widget>>,
     sync_form_gen: Cell<u64>,
     sync_form_error: RefCell<String>,
+    /// Server and username typed into the login form, kept across a failed
+    /// attempt so the form does not come back empty. Never the password.
+    sync_draft: RefCell<(String, String)>,
 }
 
 impl Window {
@@ -505,6 +508,7 @@ impl Window {
             sync_rows: RefCell::new(Vec::new()),
             sync_form_gen: Cell::new(0),
             sync_form_error: RefCell::new(String::new()),
+            sync_draft: RefCell::new((String::new(), String::new())),
         });
         *this.me.borrow_mut() = Rc::downgrade(&this);
         this.bind_virtual(&this.continue_list, false);
@@ -3414,6 +3418,11 @@ impl Window {
         let password = adw::PasswordEntryRow::builder()
             .title("App password")
             .build();
+        {
+            let draft = self.sync_draft.borrow();
+            server.set_text(&draft.0);
+            username.set_text(&draft.1);
+        }
         let error_text = self.sync_form_error.borrow().clone();
         let error = gtk::Label::new(Some(&error_text));
         error.set_wrap(true);
@@ -3423,8 +3432,10 @@ impl Window {
         error.add_css_class("caption");
         error.add_css_class("error");
         error.set_visible(!error_text.is_empty());
+        error.set_margin_top(6);
         let button = gtk::Button::with_label("Log in");
         button.add_css_class("suggested-action");
+        button.set_margin_top(12);
         button.set_hexpand(true);
         let this = self.rc();
         let server_row = server.clone();
@@ -3469,11 +3480,13 @@ impl Window {
         let sync_now = gtk::Button::with_label("Sync now");
         sync_now.add_css_class("suggested-action");
         sync_now.set_hexpand(true);
+        sync_now.set_margin_top(12);
         let this = self.rc();
         sync_now.connect_clicked(move |_| this.start_sync(false, true));
         let logout = gtk::Button::with_label("Log out");
         logout.add_css_class("destructive-action");
         logout.set_hexpand(true);
+        logout.set_margin_top(6);
         let this = self.rc();
         logout.connect_clicked(move |_| this.submit_logout());
         self.add_sync_row(group, &row);
@@ -3492,6 +3505,7 @@ impl Window {
             return;
         }
         self.sync_form_error.borrow_mut().clear();
+        *self.sync_draft.borrow_mut() = (server.clone(), username.clone());
         self.sync_running.set(true);
         self.auth_busy.set(true);
         self.fill_sync_form();
@@ -3541,12 +3555,7 @@ impl Window {
             return;
         }
         self.sync_running.set(true);
-        let loaded = self
-            .play
-            .borrow()
-            .episode
-            .as_ref()
-            .map(|episode| episode.id);
+        let loaded = self.sync_protected_episode();
         let playing = if self.audio_playing() {
             self.play
                 .borrow()
@@ -3640,17 +3649,13 @@ impl Window {
         if report.busy && report.push_only {
             self.arm_sync_push();
         }
-        let loaded = self
-            .play
-            .borrow()
-            .episode
-            .as_ref()
-            .map(|episode| episode.id);
+        let loaded = self.sync_protected_episode();
         let mut lists =
             report.lists_changed || !report.added.is_empty() || !report.removed_show_ids.is_empty();
         if lytt::sync::retry_unmatched(&self.store, loaded).unwrap_or(false) {
             lists = true;
         }
+        self.adopt_synced_position();
         for id in &report.removed_show_ids {
             self.drop_removed_show(*id);
         }
@@ -3663,6 +3668,54 @@ impl Window {
         }
         self.fill_sync_form();
         lists
+    }
+
+    /// The episode sync must not move: the loaded one, but only while it
+    /// plays. A paused episode takes a newer position from another device.
+    fn sync_protected_episode(&self) -> Option<i64> {
+        if !self.audio_playing() {
+            return None;
+        }
+        self.play
+            .borrow()
+            .episode
+            .as_ref()
+            .map(|episode| episode.id)
+    }
+
+    /// After a sync, move the paused player to the position another device
+    /// wrote, so pressing play continues from there. Never starts playback.
+    fn adopt_synced_position(&self) {
+        if self.audio_playing() {
+            return;
+        }
+        let Some(current) = self.play.borrow().episode.clone() else {
+            return;
+        };
+        let Ok(Some(saved)) = self.store.episode(current.id) else {
+            return;
+        };
+        if saved.position_ms == current.position_ms && saved.played == current.played {
+            return;
+        }
+        let start = playback::resume_position(saved.position_ms, saved.duration_ms, saved.played);
+        if self.audio_has_media() {
+            self.audio_queue_seek(start);
+        }
+        {
+            let mut play = self.play.borrow_mut();
+            play.shown_position = start;
+            if let Some(episode) = play.episode.as_mut() {
+                episode.position_ms = saved.position_ms;
+                episode.played = saved.played;
+                if episode.duration_ms.is_none() {
+                    episode.duration_ms = saved.duration_ms;
+                }
+            }
+            play.last_flush = Instant::now();
+        }
+        self.refresh_chrome();
+        self.publish_mpris(true);
     }
 
     fn drop_removed_show(&self, show_id: i64) {
