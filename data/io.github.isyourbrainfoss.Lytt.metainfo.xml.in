@@ -55,6 +55,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.5" date="2026-12-02">
+      <description>
+        <p>The developer name in software centres and on the About page is isyourbrainfoss.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-02">
       <description>
         <p>Easier to open a show from wherever you are listening:</p>

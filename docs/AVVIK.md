@@ -788,7 +788,7 @@ would make every row about 28 px taller or grow the player bar.
 Revert the `feat(ui): tappable show name ...` commits.
 
 
-## Unreleased: developer name in Bazaar is isyourbrainfoss
+## 0.1.5: developer name in Bazaar is isyourbrainfoss
 
 ### What
 
