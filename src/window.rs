@@ -1713,6 +1713,7 @@ impl Window {
             done.set_tooltip_text(Some("Played"));
             meta.append(&done);
         }
+        let mut queue_show = None;
         let subtitle = gtk::Label::new(Some(&episode_subtitle(
             episode.played,
             episode.position_ms,
@@ -1734,10 +1735,18 @@ impl Window {
             let this = self.rc();
             let show_id = episode.show_id;
             show.connect_clicked(move |_| this.open_show(show_id));
-            meta.append(&show);
+            if kind == RowKind::Queue {
+                // The drag handle leaves too little room beside the time.
+                queue_show = Some(show);
+            } else {
+                meta.append(&show);
+            }
         }
         text.append(&title);
         text.append(&meta);
+        if let Some(show) = queue_show {
+            text.append(&show);
+        }
         outer.append(&text);
         let id = episode.id;
         let play = icon_button("media-playback-start-symbolic", "Play");
@@ -4401,12 +4410,10 @@ fn now_playing_page() -> (adw::NavigationPage, NowPlaying) {
     title.set_justify(gtk::Justification::Center);
     title.set_halign(gtk::Align::Center);
     title.set_xalign(0.5);
-    let (show_btn, show) = show_link(false, false);
+    let (show_btn, show) = show_link(false, true);
     show_btn.add_css_class("show-link-large");
     show_btn.add_css_class("show-link-np");
-    show_btn.set_halign(gtk::Align::Fill);
-    show_btn.set_margin_start(24);
-    show_btn.set_margin_end(24);
+    show_btn.set_halign(gtk::Align::Center);
     show.set_justify(gtk::Justification::Center);
     show.set_xalign(0.5);
     show.set_wrap(true);
