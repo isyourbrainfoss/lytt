@@ -1,4 +1,4 @@
-project('lytt', version: '0.1.3', meson_version: '>= 0.63.0', license: 'GPL-3.0-or-later')
+project('lytt', version: '0.1.4', meson_version: '>= 0.63.0', license: 'GPL-3.0-or-later')
 app_id = 'io.github.isyourbrainfoss.Lytt'
 dependency('gtk4', version: '>= 4.12')
 dependency('libadwaita-1', version: '>= 1.5')

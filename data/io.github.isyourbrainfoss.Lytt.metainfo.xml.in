@@ -55,6 +55,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.4" date="2026-12-02">
+      <description>
+        <p>Easier to open a show from wherever you are listening:</p>
+        <ul>
+          <li>Tap the show name on an episode, on Now playing, on the player bar, or in a list, and the show page opens. From Now playing the player closes first, so Back takes you where you were.</li>
+          <li>Dates in the current year are shown without the year, so the show name has room.</li>
+          <li>An empty Shows page has a "Find a podcast" button.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-11-30">
       <description>
         <p>Faster and a new look:</p>

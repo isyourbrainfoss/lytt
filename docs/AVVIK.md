@@ -747,7 +747,7 @@ After the change the visible covers arrived in about 8 s.
 
 Revert `perf(art): drop covers for rows scrolled past and load the newest first`.
 
-## Unreleased: tappable show name
+## 0.1.4: tappable show name
 
 ### What
 
