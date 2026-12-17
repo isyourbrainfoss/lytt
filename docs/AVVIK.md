@@ -878,7 +878,7 @@ None.
 
 Revert this entry's commit.
 
-## Episode search inside a show (feature/episode-search, unreleased)
+## 0.1.7 (2026-12-17) — Episode search inside a show
 
 ### What
 

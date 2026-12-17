@@ -55,6 +55,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.7" date="2026-12-17">
+      <description>
+        <p>Search inside a podcast:</p>
+        <ul>
+          <li>The search button on a podcast page, or Ctrl+F, finds episodes of that podcast by title and description</li>
+          <li>Every word must match, and case does not matter, including æ, ø and å</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.6" date="2026-12-02">
       <description>
         <p>Sync with Nextcloud:</p>
