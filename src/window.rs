@@ -93,6 +93,13 @@ enum Work {
     SyncDone(lytt::sync::SyncReport),
     /// Held remote positions matched after a feed refresh.
     SyncApplied,
+    /// Episode search inside a show finished on a worker thread.
+    EpisodeSearchDone {
+        generation: u64,
+        show_id: i64,
+        query: String,
+        result: std::result::Result<Vec<EpisodeRef>, String>,
+    },
 }
 
 /// The episode details page, refilled when the episode changes.
@@ -115,7 +122,14 @@ struct ShowPage {
     status: adw::StatusPage,
     refresh: gtk::Button,
     page: adw::NavigationPage,
+    search_toggle: gtk::ToggleButton,
+    search_entry: gtk::SearchEntry,
+    /// The query the list is filtered by. Empty when the full list shows.
+    search_query: RefCell<String>,
 }
+
+/// Typing pause before an episode search starts.
+const EPISODE_SEARCH_DELAY: Duration = Duration::from_millis(150);
 
 struct PendingArt {
     picture: gtk::Picture,
@@ -276,6 +290,10 @@ pub struct Window {
     /// One-shot push after pause or a settled seek. Not a repeating timer.
     sync_push: RefCell<Option<glib::SourceId>>,
     seek_note: RefCell<Option<glib::SourceId>>,
+    /// Counts episode searches; a result from an older search is dropped.
+    episode_search_generation: Cell<u64>,
+    /// Debounce timer for typing in the show page search.
+    episode_search_timer: RefCell<Option<glib::SourceId>>,
     sync_running: Cell<bool>,
     auth_busy: Cell<bool>,
     sync_group: RefCell<Option<adw::PreferencesGroup>>,
@@ -506,6 +524,8 @@ impl Window {
             in_show_view: Cell::new(false),
             sync_push: RefCell::new(None),
             seek_note: RefCell::new(None),
+            episode_search_generation: Cell::new(0),
+            episode_search_timer: RefCell::new(None),
             sync_running: Cell::new(false),
             auth_busy: Cell::new(false),
             sync_group: RefCell::new(None),
@@ -1218,6 +1238,24 @@ impl Window {
             }
         });
         self.win.add_controller(key);
+
+        // Ctrl+F opens the episode search while a show page is on screen.
+        // Capture phase, so a focused row or entry does not swallow it.
+        let find = gtk::EventControllerKey::new();
+        find.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let this = self.rc();
+        find.connect_key_pressed(move |_, key, _, state| {
+            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            if ctrl
+                && matches!(key, gtk::gdk::Key::f | gtk::gdk::Key::F)
+                && this.open_episode_search()
+            {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.win.add_controller(find);
     }
 
     fn wire_now_playing(&self, np: &NowPlaying) {
@@ -1391,6 +1429,8 @@ impl Window {
                     let mut open = this.show_page.borrow_mut();
                     if open.as_ref().is_some_and(|show| show.page == *page) {
                         *open = None;
+                        drop(open);
+                        this.cancel_episode_search();
                     }
                 }
                 _ => {}
@@ -3055,7 +3095,150 @@ impl Window {
                 }
             }
         }
+        let query = self
+            .show_page
+            .borrow()
+            .as_ref()
+            .map(|page| page.search_query.borrow().clone())
+            .unwrap_or_default();
+        if !query.is_empty() && !episodes.is_empty() {
+            // Keep the filtered view: search again instead of showing
+            // everything. The current rows stay until the result arrives.
+            self.start_episode_search(id, query);
+            return;
+        }
+        if !query.is_empty() {
+            self.show_episode_search_results(id, &query, episodes);
+            return;
+        }
         board.set_episodes(episodes);
+    }
+
+    /// Drop any pending or running episode search result.
+    fn cancel_episode_search(&self) {
+        cancel_source(&self.episode_search_timer);
+        self.episode_search_generation
+            .set(self.episode_search_generation.get().wrapping_add(1));
+    }
+
+    /// The text in the open show page's search entry, if the search is open.
+    fn episode_search_text(&self) -> Option<(i64, String)> {
+        let page = self.show_page.borrow();
+        let page = page.as_ref()?;
+        if !page.search_toggle.is_active() {
+            return Some((page.id, String::new()));
+        }
+        Some((page.id, page.search_entry.text().trim().to_string()))
+    }
+
+    /// The search entry changed. Clearing restores the full list at once;
+    /// typing starts a search after a short pause.
+    fn on_episode_search_changed(&self) {
+        let Some((id, query)) = self.episode_search_text() else {
+            return;
+        };
+        self.cancel_episode_search();
+        if let Some(page) = self.show_page.borrow().as_ref() {
+            *page.search_query.borrow_mut() = query.clone();
+        }
+        if query.is_empty() {
+            self.fill_show_page();
+            return;
+        }
+        let this = self.rc();
+        let timer = glib::timeout_add_local_once(EPISODE_SEARCH_DELAY, move || {
+            this.episode_search_timer.borrow_mut().take();
+            this.start_episode_search(id, query);
+        });
+        *self.episode_search_timer.borrow_mut() = Some(timer);
+    }
+
+    /// Run the search on a worker thread so a long show does not stall typing.
+    fn start_episode_search(&self, show_id: i64, query: String) {
+        let generation = self.episode_search_generation.get().wrapping_add(1);
+        self.episode_search_generation.set(generation);
+        let store = self.store.clone();
+        let tx = self.work_tx.clone();
+        std::thread::spawn(move || {
+            let result = store.search_episodes_for_show(show_id, &query);
+            let _ = tx.send(Work::EpisodeSearchDone {
+                generation,
+                show_id,
+                query,
+                result,
+            });
+        });
+    }
+
+    fn on_episode_search_done(
+        &self,
+        generation: u64,
+        show_id: i64,
+        query: &str,
+        result: std::result::Result<Vec<EpisodeRef>, String>,
+    ) {
+        if generation != self.episode_search_generation.get() {
+            return;
+        }
+        let current = self.episode_search_text();
+        let Some((open_id, current_query)) = current else {
+            return;
+        };
+        if open_id != show_id || current_query != query {
+            return;
+        }
+        let still_wanted = self
+            .show_page
+            .borrow()
+            .as_ref()
+            .is_some_and(|page| *page.search_query.borrow() == query);
+        if !still_wanted {
+            return;
+        }
+        match result {
+            Ok(episodes) => self.show_episode_search_results(show_id, query, episodes),
+            Err(err) => self.toast(&err),
+        }
+    }
+
+    fn show_episode_search_results(&self, show_id: i64, query: &str, episodes: Vec<EpisodeRef>) {
+        let Some((board, status)) = self
+            .show_page
+            .borrow()
+            .as_ref()
+            .filter(|page| page.id == show_id)
+            .map(|page| (page.board.clone(), page.status.clone()))
+        else {
+            return;
+        };
+        if episodes.is_empty() && !query.is_empty() {
+            status.set_icon_name(Some("system-search-symbolic"));
+            status.set_title("No matching episodes");
+            status.set_description(Some("Try a different search term."));
+            status.set_child(None::<&gtk::Widget>);
+        }
+        board.set_episodes(episodes);
+        if std::env::var_os("LYTT_TRACE").is_some() {
+            eprintln!("lytt: trace episode-search {query:?} shown");
+        }
+    }
+
+    /// Ctrl+F on the show page opens the episode search and focuses it.
+    fn open_episode_search(&self) -> bool {
+        let visible = self.nav.visible_page();
+        let Some((toggle, entry)) = self
+            .show_page
+            .borrow()
+            .as_ref()
+            .filter(|page| visible.as_ref() == Some(&page.page))
+            .map(|page| (page.search_toggle.clone(), page.search_entry.clone()))
+        else {
+            return false;
+        };
+        toggle.set_active(true);
+        entry.grab_focus();
+        entry.select_region(0, -1);
+        true
     }
 
     fn subscribe_feed(&self, url: &str, title: &str, image: &str) {
@@ -3119,9 +3302,27 @@ impl Window {
         let Some(status) = board.status() else {
             return;
         };
+        self.cancel_episode_search();
         let header = adw::HeaderBar::new();
         let refresh = icon_button("view-refresh-symbolic", "Refresh this show");
         header.pack_start(&refresh);
+        let search_toggle = gtk::ToggleButton::new();
+        search_toggle.set_icon_name("system-search-symbolic");
+        search_toggle.set_tooltip_text(Some("Search episodes"));
+        search_toggle.add_css_class("flat");
+        search_toggle.set_valign(gtk::Align::Center);
+        header.pack_end(&search_toggle);
+        let search_entry = gtk::SearchEntry::new();
+        search_entry.set_placeholder_text(Some("Search episodes"));
+        search_entry.set_hexpand(true);
+        let search_bar = gtk::SearchBar::new();
+        search_bar.set_child(Some(&search_entry));
+        search_bar.connect_entry(&search_entry);
+        search_toggle
+            .bind_property("active", &search_bar, "search-mode-enabled")
+            .bidirectional()
+            .sync_create()
+            .build();
         // A menu instead of more header buttons, so the title still fits
         // at 360 px.
         let this = self.rc();
@@ -3145,6 +3346,7 @@ impl Window {
         header.pack_end(&more);
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
+        toolbar.add_top_bar(&search_bar);
         toolbar.set_content(Some(&pane));
         let page = adw::NavigationPage::new(&toolbar, &show.title);
         page.set_tag(Some("show"));
@@ -3157,6 +3359,8 @@ impl Window {
             let mut open = this.show_page.borrow_mut();
             if open.as_ref().map(|p| &p.page) == Some(hidden) && leaving {
                 *open = None;
+                drop(open);
+                this.cancel_episode_search();
             }
         });
         *self.show_page.borrow_mut() = Some(ShowPage {
@@ -3165,6 +3369,32 @@ impl Window {
             status,
             refresh,
             page: page.clone(),
+            search_toggle: search_toggle.clone(),
+            search_entry: search_entry.clone(),
+            search_query: RefCell::new(String::new()),
+        });
+        let this = self.rc();
+        search_entry.connect_search_changed(move |_| this.on_episode_search_changed());
+        let this = self.rc();
+        search_entry.connect_stop_search(move |_| {
+            if let Some(page) = this.show_page.borrow().as_ref() {
+                page.search_toggle.set_active(false);
+            }
+        });
+        let this = self.rc();
+        search_toggle.connect_toggled(move |toggle| {
+            if !toggle.is_active() {
+                // Closing the search restores the full list right away.
+                this.cancel_episode_search();
+                let had_query = this.show_page.borrow().as_ref().is_some_and(|page| {
+                    let had = !page.search_query.borrow().is_empty();
+                    page.search_query.borrow_mut().clear();
+                    had
+                });
+                if had_query {
+                    this.fill_show_page();
+                }
+            }
         });
         // The shell paints before the episode query. A show opened before the
         // first frame (none today) still fills immediately so that frame has rows.
@@ -4178,6 +4408,12 @@ impl Window {
                 Work::Reload => reload = true,
                 Work::Toast(text) => self.toast(&text),
                 Work::Search(hits) => self.show_hits(hits),
+                Work::EpisodeSearchDone {
+                    generation,
+                    show_id,
+                    query,
+                    result,
+                } => self.on_episode_search_done(generation, show_id, &query, result),
                 Work::DownloadDone(id) => {
                     self.downloading.borrow_mut().remove(&id);
                     details = true;
@@ -5203,6 +5439,7 @@ fn apply_show_status(status: &adw::StatusPage, state: &ShowPageState, this: &Rc<
     match state {
         ShowPageState::Episodes => {
             status.set_child(None::<&gtk::Widget>);
+            status.set_icon_name(Some("io.github.isyourbrainfoss.Lytt-symbolic"));
         }
         ShowPageState::Fetching => {
             status.set_title("Fetching episodes…");
@@ -5224,6 +5461,7 @@ fn apply_show_status(status: &adw::StatusPage, state: &ShowPageState, this: &Rc<
             status.set_child(Some(&retry));
         }
         ShowPageState::Empty => {
+            status.set_icon_name(Some("io.github.isyourbrainfoss.Lytt-symbolic"));
             status.set_title("Nothing here");
             status.set_description(Some("This show has no episodes yet."));
             let refresh = gtk::Button::with_label("Refresh");

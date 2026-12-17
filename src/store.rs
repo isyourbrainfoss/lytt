@@ -140,6 +140,31 @@ SELECT e.id, e.show_id, e.title, e.audio_url, e.duration_ms, e.published, \
 e.image_url, e.played, e.position_ms, e.local_path, s.title, s.image_url \
 FROM episodes e JOIN shows s ON s.id = e.show_id";
 
+/// List columns plus the description, for searching inside one show.
+const EPISODE_SEARCH_SQL: &str = "\
+SELECT e.id, e.show_id, e.title, e.audio_url, e.duration_ms, e.published, \
+e.image_url, e.played, e.position_ms, e.local_path, s.title, s.image_url, e.description \
+FROM episodes e JOIN shows s ON s.id = e.show_id";
+
+/// The words of a search query, lowercased. Empty for a blank query.
+pub fn search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Whether every term is in the title or in the plain-text description.
+pub fn episode_matches(title: &str, description: &str, terms: &[String]) -> bool {
+    let title = title.to_lowercase();
+    let mut notes: Option<String> = None;
+    terms.iter().all(|term| {
+        if title.contains(term.as_str()) {
+            return true;
+        }
+        let notes =
+            notes.get_or_insert_with(|| crate::model::plain_text(description).to_lowercase());
+        notes.contains(term.as_str())
+    })
+}
+
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<Connection>>,
@@ -430,6 +455,41 @@ impl Store {
             ),
             &[show_id],
         )
+    }
+
+    /// Episodes of one show that match every word of `query`, newest first.
+    ///
+    /// A word matches when it is in the title or in the plain text of the
+    /// description (tags removed, entities decoded), ignoring case. Words may
+    /// match in different places, so one can be in the title and another in
+    /// the description. A blank query returns the full list.
+    ///
+    /// Descriptions are read here only. Opening a show keeps using
+    /// [`Self::episodes_for_show_list`], which never reads them.
+    pub fn search_episodes_for_show(&self, show_id: i64, query: &str) -> Result<Vec<EpisodeRef>> {
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            return self.episodes_for_show_list(show_id);
+        }
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(&format!(
+                "{EPISODE_SEARCH_SQL} WHERE e.show_id = ?1 ORDER BY e.published DESC, e.id DESC"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([show_id], |row| {
+                Ok((map_episode_ref(row)?, row.get::<_, String>(12)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut hits = Vec::new();
+        for row in rows {
+            let (episode, description) = row.map_err(|e| e.to_string())?;
+            if episode_matches(&episode.title, &description, &terms) {
+                hits.push(episode);
+            }
+        }
+        Ok(hits)
     }
 
     /// Show with the most episodes. Counts rows; it does not read descriptions.
@@ -2545,5 +2605,170 @@ mod tests {
             store.downloads_for_show(show).unwrap(),
             vec![(eps[1].id, "/tmp/lytt-stale.mp3".to_string())]
         );
+    }
+
+    fn search_fixture() -> (std::path::PathBuf, Store, i64, i64) {
+        let dir = std::env::temp_dir().join(format!(
+            "lytt-search-{}-{}-{:?}",
+            std::process::id(),
+            unix_now(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe("https://example.com/search.xml", "Search")
+            .unwrap();
+        let other = store
+            .subscribe("https://example.com/other.xml", "Other")
+            .unwrap();
+        let ep = |guid: &str, title: &str, description: &str, published: i64| ParsedEpisode {
+            guid: guid.into(),
+            title: title.into(),
+            description: description.into(),
+            audio_url: format!("https://example.com/{guid}.mp3"),
+            mime: "audio/mpeg".into(),
+            duration_ms: Some(1_800_000),
+            published,
+            image_url: String::new(),
+            chapters_url: String::new(),
+            chapters: Vec::new(),
+        };
+        let feed = |title: &str, episodes: Vec<ParsedEpisode>| ParsedFeed {
+            title: title.into(),
+            description: String::new(),
+            site_url: String::new(),
+            image_url: String::new(),
+            author: String::new(),
+            episodes,
+        };
+        store
+            .apply_feed(
+                show,
+                &feed(
+                    "Search",
+                    vec![
+                        ep("a", "Interview with Ada", "<p>A talk about engines.</p>", 50),
+                        ep(
+                            "b",
+                            "Blue Monday",
+                            "<div class=\"notes\"><p>Guests talk about <a href=\"https://span.example/x\">rain</a> &amp; snow in Troms&oslash;.</p></div>",
+                            40,
+                        ),
+                        ep("c", "Vær og vind", "<p>Om bl&aring;bær og ØL.</p>", 30),
+                        ep("d", "Plain", "Nothing special here", 20),
+                        ep("e", "Ocean story", "<p>Whales and <b>deep</b> water.</p>", 10),
+                    ],
+                ),
+            )
+            .unwrap();
+        store
+            .apply_feed(
+                other,
+                &feed(
+                    "Other",
+                    vec![ep("x", "Interview elsewhere", "<p>rain</p>", 60)],
+                ),
+            )
+            .unwrap();
+        (dir, store, show, other)
+    }
+
+    fn search_titles(episodes: &[EpisodeRef]) -> Vec<String> {
+        episodes.iter().map(|e| e.title.clone()).collect()
+    }
+
+    #[test]
+    fn search_matches_titles_and_descriptions() {
+        let (dir, store, show, _) = search_fixture();
+        let found = store.search_episodes_for_show(show, "interview").unwrap();
+        assert_eq!(search_titles(&found), vec!["Interview with Ada"]);
+        // Case-insensitive, and the description is searched too.
+        let found = store.search_episodes_for_show(show, "WHALES").unwrap();
+        assert_eq!(search_titles(&found), vec!["Ocean story"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_ignores_html_tags_and_attributes() {
+        let (dir, store, show, _) = search_fixture();
+        for query in ["div", "href", "span.example", "<p>", "class"] {
+            let found = store.search_episodes_for_show(show, query).unwrap();
+            assert!(found.is_empty(), "{query}: {:?}", search_titles(&found));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_decodes_html_entities() {
+        let (dir, store, show, _) = search_fixture();
+        let found = store.search_episodes_for_show(show, "tromsø").unwrap();
+        assert_eq!(search_titles(&found), vec!["Blue Monday"]);
+        let found = store.search_episodes_for_show(show, "rain &").unwrap();
+        assert_eq!(search_titles(&found), vec!["Blue Monday"]);
+        let found = store.search_episodes_for_show(show, "blåbær").unwrap();
+        assert_eq!(search_titles(&found), vec!["Vær og vind"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_requires_every_word_across_title_and_description() {
+        let (dir, store, show, _) = search_fixture();
+        // "blue" is in the title, "snow" only in the description.
+        let found = store
+            .search_episodes_for_show(show, "  Snow   BLUE ")
+            .unwrap();
+        assert_eq!(search_titles(&found), vec!["Blue Monday"]);
+        let found = store.search_episodes_for_show(show, "blue whales").unwrap();
+        assert!(found.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_for_norwegian_letters() {
+        let (dir, store, show, _) = search_fixture();
+        let found = store.search_episodes_for_show(show, "VÆR").unwrap();
+        assert_eq!(search_titles(&found), vec!["Vær og vind"]);
+        let found = store.search_episodes_for_show(show, "øl").unwrap();
+        assert_eq!(search_titles(&found), vec!["Vær og vind"]);
+        let found = store.search_episodes_for_show(show, "BLÅBÆR").unwrap();
+        assert_eq!(search_titles(&found), vec!["Vær og vind"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_without_matches_is_empty_and_blank_query_is_the_full_list() {
+        let (dir, store, show, _) = search_fixture();
+        assert!(
+            store
+                .search_episodes_for_show(show, "zzzz-no-such-word")
+                .unwrap()
+                .is_empty()
+        );
+        let all = store.episodes_for_show_list(show).unwrap();
+        assert_eq!(all.len(), 5);
+        assert_eq!(store.search_episodes_for_show(show, "   ").unwrap(), all);
+        assert_eq!(store.search_episodes_for_show(show, "").unwrap(), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_stays_inside_one_show_and_keeps_newest_first() {
+        let (dir, store, show, other) = search_fixture();
+        let found = store.search_episodes_for_show(show, "rain").unwrap();
+        assert_eq!(search_titles(&found), vec!["Blue Monday"]);
+        let found = store.search_episodes_for_show(other, "interview").unwrap();
+        assert_eq!(search_titles(&found), vec!["Interview elsewhere"]);
+        // "e" hits several episodes; they must come newest first.
+        let found = store.search_episodes_for_show(show, "e").unwrap();
+        let all = store.episodes_for_show_list(show).unwrap();
+        let expected: Vec<i64> = all
+            .iter()
+            .filter(|e| found.iter().any(|f| f.id == e.id))
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(found.iter().map(|e| e.id).collect::<Vec<_>>(), expected);
+        assert!(found.len() >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
