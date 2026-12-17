@@ -3102,15 +3102,13 @@ impl Window {
             .map(|page| page.search_query.borrow().clone())
             .unwrap_or_default();
         if !query.is_empty() && !episodes.is_empty() {
+            cancel_source(&self.episode_search_timer);
             // Keep the filtered view: search again instead of showing
             // everything. The current rows stay until the result arrives.
             self.start_episode_search(id, query);
             return;
         }
-        if !query.is_empty() {
-            self.show_episode_search_results(id, &query, episodes);
-            return;
-        }
+        // An empty show keeps its own status (fetching, failed, no episodes).
         board.set_episodes(episodes);
     }
 

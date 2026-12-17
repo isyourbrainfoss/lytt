@@ -877,3 +877,28 @@ None.
 ### Rollback
 
 Revert this entry's commit.
+
+## Episode search inside a show (feature/episode-search, unreleased)
+
+### What
+
+The show page has a search toggle in the header bar and a `GtkSearchBar` below it. Ctrl+F opens it while the show page is visible. The list shows the episodes of that show where every word of the query is in the title or in the plain text of the description, newest first. No matches shows "No matching episodes".
+
+### Why and trade-offs
+
+- `episodes_for_show_list` is unchanged and still does not read descriptions, so opening a show stays as fast as before.
+- Search is a plain scan in Rust, not SQLite FTS. Each search reads the descriptions of one show and strips the HTML with `model::plain_text`, so tags and attributes do not match and entities are decoded. Words can match across title and description. On The Daily (3053 episodes, about 6 MB of HTML descriptions) one search takes about 33 ms in a release build (about 260 ms in a debug build) on one core of the build box. It runs on a worker thread after a 150 ms typing pause, so the UI does not wait. An FTS index would be faster but needs schema changes and index upkeep on every feed refresh; that is not worth it at this size.
+- Descriptions are not cached between searches, so each keystroke pause reads them again. This keeps memory flat and always sees refreshed feeds.
+- Matching is by substring, not whole words, and does not fold accents ("dod" does not match "død"). Case is ignored, including æ, ø and å.
+- A refresh or other refill of the show page while a query is active runs the search again instead of replacing the filtered list. If the show has no episodes, the page keeps its own status.
+- Escape in the search entry closes the search (GtkSearchEntry `stop-search`) and restores the full list. The search bar does not capture typing from the page, so list keyboard navigation is unchanged.
+- Going back from an episode's details to the show keeps the search. Leaving the show page drops it.
+
+### Files
+
+- `src/store.rs`
+- `src/window.rs`
+
+### Rollback
+
+Revert this entry's commit.
