@@ -903,7 +903,7 @@ The show page has a search toggle in the header bar and a `GtkSearchBar` below i
 
 Revert this entry's commit.
 
-## Playback position, duration and pause near the end (unreleased)
+## 0.1.8 (2026-12-23) — Playback position, duration and pause near the end
 
 ### What
 

@@ -55,6 +55,17 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.8" date="2026-12-23">
+      <description>
+        <p>Playback fixes:</p>
+        <ul>
+          <li>The saved position is no longer cut short when the feed gives a duration that is shorter than the episode</li>
+          <li>The real length of the audio replaces a wrong length from the feed, and played time is never shown longer than the total</li>
+          <li>Pausing near the end and pressing play continues from the pause instead of starting over</li>
+          <li>The episode restored at startup no longer starts from the beginning</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.7" date="2026-12-17">
       <description>
         <p>Search inside a podcast:</p>
