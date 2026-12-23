@@ -72,19 +72,32 @@ pub fn should_mark_played(position_ms: i64, duration_ms: Option<i64>) -> bool {
     at_fraction || at_tail
 }
 
-/// Where to start an episode that is being loaded. A played episode, or one
-/// whose saved position is already in the played zone near the end, starts
-/// again from 0 instead of ending at once.
+/// Where to start an episode that is being loaded. The saved position is
+/// kept, also when the episode is marked played near the end (95% or the
+/// last 30 s) and the listener paused there: play then continues from the
+/// pause. Only an episode that really reached its end starts again from 0.
+/// The end of the stream stores position 0 (`Transport::End`); rows written
+/// by older versions kept the duration as the position, so a played episode
+/// whose position is exactly its duration also counts as finished.
 pub fn resume_position(position_ms: i64, duration_ms: Option<i64>, played: bool) -> i64 {
-    if played || should_mark_played(position_ms, duration_ms) {
+    let position = position_ms.max(0);
+    if played
+        && let Some(duration) = duration_ms
+        && duration > 0
+        && position == duration
+    {
         return 0;
     }
-    if let Some(duration) = duration_ms {
-        if duration > 0 && position_ms >= duration {
-            return 0;
-        }
+    position
+}
+
+/// Duration to show and to compare the position with. Never shorter than
+/// the position, so elapsed time cannot be longer than the total.
+pub fn effective_duration(duration_ms: Option<i64>, position_ms: i64) -> Option<i64> {
+    match duration_ms {
+        Some(duration) if duration > 0 => Some(duration.max(position_ms)),
+        _ => None,
     }
-    position_ms.max(0)
 }
 
 /// MPRIS Next / Previous (steering wheel, headset) as AntennaPod does it by
@@ -107,12 +120,13 @@ pub fn hidden_idle_exit(paused_for: std::time::Duration) -> bool {
     paused_for >= HIDDEN_PAUSED_EXIT
 }
 
-pub fn clamp_position(position_ms: i64, duration_ms: Option<i64>) -> i64 {
-    let next = position_ms.max(0);
-    match duration_ms {
-        Some(duration) if duration > 0 => next.min(duration),
-        _ => next,
-    }
+/// A stored position is never cut down to the stored duration. The duration
+/// often comes from the feed (`itunes:duration`), and feeds are often shorter
+/// than the audio (dynamic ads, VBR MP3, a replaced file). Cutting the
+/// position to that value froze the saved position at the feed length, and a
+/// later start then saw "at the end" and began again from 0.
+pub fn clamp_position(position_ms: i64, _duration_ms: Option<i64>) -> i64 {
+    position_ms.max(0)
 }
 
 /// Apply a transport action. `Play` leaves `played` untouched.
@@ -129,9 +143,10 @@ pub fn apply_transport(head: Playhead, action: Transport) -> Playhead {
                 clamp_position(head.position_ms.saturating_add(delta), head.duration_ms);
         }
         Transport::End => {
-            if let Some(duration) = head.duration_ms {
-                next.position_ms = duration.max(0);
-            }
+            // Finished. Position 0 means the next start begins at the top.
+            // A pause near the end keeps its position, so the two cases stay
+            // apart.
+            next.position_ms = 0;
             next.played = true;
         }
     }
@@ -317,9 +332,9 @@ mod tests {
         let back = apply_transport(head, Transport::Skip(-10_000));
         assert_eq!(back.position_ms, 0);
         assert!(!back.played);
+        // Not cut to the duration: the stored duration may be a short feed value.
         let forward = apply_transport(head, Transport::Skip(30_000));
-        assert_eq!(forward.position_ms, 20_000);
-        assert!(forward.played);
+        assert_eq!(forward.position_ms, 35_000);
     }
 
     #[test]
@@ -333,20 +348,98 @@ mod tests {
     #[test]
     fn finished_or_played_episode_starts_from_zero() {
         let hour = Some(3_600_000);
-        // Played flag wins even mid-episode.
-        assert_eq!(resume_position(600_000, hour, true), 0);
-        // Saved in the last 30 s.
-        assert_eq!(resume_position(3_590_000, hour, false), 0);
+        // Played by hand: marking played resets the position to 0.
+        assert_eq!(resume_position(0, hour, true), 0);
+        // Finished at the end of the stream: older versions stored the duration.
+        assert_eq!(resume_position(3_600_000, hour, true), 0);
+        assert_eq!(resume_position(-5, None, false), 0);
+    }
+
+    #[test]
+    fn paused_near_the_end_resumes_there() {
+        let hour = Some(3_600_000);
+        // Marked played automatically in the last 30 s, paused there.
+        assert_eq!(resume_position(3_590_000, hour, true), 3_590_000);
+        assert_eq!(resume_position(3_590_000, hour, false), 3_590_000);
         // Past 95 %.
-        assert_eq!(resume_position(3_430_000, hour, false), 0);
-        // At or past the end.
-        assert_eq!(resume_position(3_600_000, hour, false), 0);
-        assert_eq!(resume_position(9_999_999, Some(60_000), false), 0);
+        assert_eq!(resume_position(3_430_000, hour, true), 3_430_000);
+        // Played flag mid-episode (marked played elsewhere, then moved back).
+        assert_eq!(resume_position(600_000, hour, true), 600_000);
         // Ordinary resume keeps the position.
         assert_eq!(resume_position(600_000, hour, false), 600_000);
         // Unknown duration keeps it too.
         assert_eq!(resume_position(600_000, None, false), 600_000);
-        assert_eq!(resume_position(-5, None, false), 0);
+    }
+
+    #[test]
+    fn position_past_a_short_feed_duration_is_kept() {
+        // Feed says 40 min, audio is 60 min. 50 min in must survive a save
+        // and a restart.
+        let feed = Some(2_400_000);
+        let head = Playhead {
+            position_ms: 0,
+            duration_ms: feed,
+            played: false,
+            speed: 1.0,
+        };
+        let saved = apply_transport(head, Transport::Tick(3_000_000));
+        assert_eq!(saved.position_ms, 3_000_000);
+        assert_eq!(clamp_position(3_000_000, feed), 3_000_000);
+        assert_eq!(resume_position(3_000_000, feed, saved.played), 3_000_000);
+        // Exactly at the feed length and played: indistinguishable from an old
+        // finished row, which stored the duration. Starts from 0.
+        assert_eq!(resume_position(2_400_000, feed, true), 0);
+        assert_eq!(resume_position(2_400_001, feed, true), 2_400_001);
+        let seek = apply_transport(head, Transport::Seek(3_100_000));
+        assert_eq!(seek.position_ms, 3_100_000);
+    }
+
+    #[test]
+    fn end_of_stream_resets_the_position_for_the_next_start() {
+        let head = Playhead {
+            position_ms: 3_590_000,
+            duration_ms: Some(3_600_000),
+            played: true,
+            speed: 1.0,
+        };
+        let end = apply_transport(head, Transport::End);
+        assert!(end.played);
+        assert_eq!(end.position_ms, 0);
+        assert_eq!(
+            resume_position(end.position_ms, end.duration_ms, end.played),
+            0
+        );
+    }
+
+    #[test]
+    fn auto_mark_played_keeps_the_position() {
+        let head = Playhead {
+            position_ms: 0,
+            duration_ms: Some(3_600_000),
+            played: false,
+            speed: 1.0,
+        };
+        let near_end = apply_transport(head, Transport::Tick(3_585_000));
+        assert!(near_end.played);
+        assert_eq!(near_end.position_ms, 3_585_000);
+        let paused = apply_transport(near_end, Transport::Pause);
+        assert_eq!(paused.position_ms, 3_585_000);
+        let played_again = apply_transport(paused, Transport::Play);
+        assert_eq!(played_again.position_ms, 3_585_000);
+    }
+
+    #[test]
+    fn shown_duration_is_never_shorter_than_the_position() {
+        assert_eq!(
+            effective_duration(Some(2_400_000), 3_000_000),
+            Some(3_000_000)
+        );
+        assert_eq!(
+            effective_duration(Some(3_600_000), 3_000_000),
+            Some(3_600_000)
+        );
+        assert_eq!(effective_duration(Some(0), 3_000_000), None);
+        assert_eq!(effective_duration(None, 3_000_000), None);
     }
 
     #[test]

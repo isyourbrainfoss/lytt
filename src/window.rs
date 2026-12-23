@@ -161,6 +161,10 @@ struct PlayState {
     last_flush: Instant,
     scrub_until: Instant,
     shown_position: i64,
+    /// The loaded episode ran to the end of its stream and nothing followed.
+    /// Only then does the next play start again from 0. A pause near the end
+    /// leaves this false, even when the episode is already marked played.
+    ended: bool,
 }
 
 /// Wakes the main loop. The closure writes one byte; the UI thread drains it.
@@ -501,6 +505,7 @@ impl Window {
                 last_flush: Instant::now(),
                 scrub_until: Instant::now(),
                 shown_position: 0,
+                ended: false,
             }),
             hits: RefCell::new(Vec::new()),
             inhibit: Inhibit::new(app),
@@ -2211,7 +2216,11 @@ impl Window {
         if !date.is_empty() {
             facts.push(date);
         }
-        if let Some(left) = model::time_left(shown_position(&episode), episode.duration_ms) {
+        let shown = shown_position(&episode);
+        if let Some(left) = model::time_left(
+            shown,
+            playback::effective_duration(episode.duration_ms, shown),
+        ) {
             facts.push(left);
         }
         if episode.played {
@@ -2352,10 +2361,13 @@ impl Window {
 
     fn load_episode(&self, mut episode: Episode, from_queue: bool, autoplay: bool) {
         let speed = self.play.borrow().speed;
-        // A played or finished episode starts again from 0 instead of ending
-        // at once.
+        // A finished episode starts again from 0. One that was only paused
+        // near the end, even if already marked played, keeps its position.
         let start =
             playback::resume_position(episode.position_ms, episode.duration_ms, episode.played);
+        // Loaded at 0 because it had finished: play starts at the top, and
+        // the pipeline may still sit at the end if this is the same episode.
+        let finished_at_top = start == 0 && start != episode.position_ms;
         if start != episode.position_ms {
             episode.position_ms = start;
             let _ = self
@@ -2368,6 +2380,7 @@ impl Window {
             play.from_queue = from_queue;
             play.shown_position = episode.position_ms;
             play.last_flush = Instant::now();
+            play.ended = finished_at_top;
         }
         let _ = self
             .store
@@ -2439,16 +2452,8 @@ impl Window {
         if self.audio_playing() {
             self.user_pause();
         } else if self.audio_has_media() {
-            let position = self.current_position();
-            let duration = self
-                .play
-                .borrow()
-                .episode
-                .as_ref()
-                .and_then(|e| e.duration_ms);
-            if position > 0 && playback::resume_position(position, duration, false) == 0 {
-                // Paused at the end (for example after the last episode
-                // finished): start over instead of ending at once.
+            if self.play.borrow().ended {
+                // The stream ran to its end: start over instead of ending at once.
                 self.seek_to(0);
             }
             self.audio_play();
@@ -2475,6 +2480,10 @@ impl Window {
                     .map(|episode| (episode, play.from_queue))
             };
             if let Some((episode, from_queue)) = saved {
+                if self.play.borrow().ended {
+                    self.play.borrow_mut().ended = false;
+                    self.seek_to(0);
+                }
                 self.load_episode(episode, from_queue, true);
             }
         }
@@ -2507,6 +2516,7 @@ impl Window {
             return;
         };
         let ms = ms.max(0);
+        self.play.borrow_mut().ended = false;
         if self.audio_has_media() {
             self.audio_seek(ms);
         }
@@ -2789,11 +2799,13 @@ impl Window {
         let Some(episode) = self.play.borrow().episode.clone() else {
             return;
         };
+        if ms <= 0 {
+            return;
+        }
         let _ = self.store.set_duration(episode.id, ms);
+        // The stream length replaces the feed length, which is often shorter.
         if let Some(current) = self.play.borrow_mut().episode.as_mut() {
-            if current.duration_ms.is_none() || current.duration_ms == Some(0) {
-                current.duration_ms = Some(ms);
-            }
+            current.duration_ms = Some(ms);
         }
     }
 
@@ -2811,6 +2823,19 @@ impl Window {
         let _ = self.store.note_play(episode.id, PlayNote::Played);
         self.arm_sync_push();
         self.audio_pause();
+        // The stream sits at its end. Rewind it and show 0, which is what
+        // Transport::End stored, so a later flush cannot write the end
+        // position back and the next play starts from the top.
+        self.audio_seek(0);
+        {
+            let mut play = self.play.borrow_mut();
+            play.ended = true;
+            play.shown_position = 0;
+            if let Some(current) = play.episode.as_mut() {
+                current.position_ms = 0;
+                current.played = true;
+            }
+        }
         self.play.borrow_mut().sleep_at_end = false;
         self.clear_sleep_label();
         let next = self
@@ -4218,6 +4243,9 @@ impl Window {
                 None
             }
         });
+        // Never show a total shorter than the elapsed time, even if the feed
+        // duration is short and the stream length is not known yet.
+        let duration = playback::effective_duration(duration, position);
         let title = episode
             .as_ref()
             .map(|e| e.title.as_str())
@@ -4307,11 +4335,12 @@ impl Window {
         let episode = self.play.borrow().episode.clone();
         let has_track = episode.is_some();
         let position = self.current_position().saturating_mul(1000);
-        let length = episode
-            .as_ref()
-            .and_then(|e| e.duration_ms)
-            .unwrap_or(0)
-            .saturating_mul(1000);
+        let length = playback::effective_duration(
+            episode.as_ref().and_then(|e| e.duration_ms),
+            self.current_position(),
+        )
+        .unwrap_or(0)
+        .saturating_mul(1000);
         // Next / Previous skip in time, so they work whenever an episode is loaded.
         let can_go_next = has_track;
         let art_url = episode
@@ -5398,6 +5427,7 @@ fn episode_subtitle(
 ) -> String {
     let position = if played { 0 } else { position_ms };
     let mut parts = Vec::new();
+    let duration_ms = playback::effective_duration(duration_ms, position);
     if let Some(left) = model::time_left(position, duration_ms) {
         parts.push(left);
     }

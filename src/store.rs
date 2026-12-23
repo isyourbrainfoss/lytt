@@ -349,7 +349,13 @@ impl Store {
                    description = excluded.description, \
                    audio_url = excluded.audio_url, \
                    mime = excluded.mime, \
-                   duration_ms = COALESCE(excluded.duration_ms, episodes.duration_ms), \
+                   duration_ms = CASE \
+                     WHEN excluded.audio_url != episodes.audio_url \
+                       THEN COALESCE(excluded.duration_ms, episodes.duration_ms) \
+                     WHEN episodes.duration_measured = 1 THEN episodes.duration_ms \
+                     ELSE COALESCE(excluded.duration_ms, episodes.duration_ms) END, \
+                   duration_measured = CASE WHEN excluded.audio_url != episodes.audio_url \
+                     THEN 0 ELSE episodes.duration_measured END, \
                    published = excluded.published, \
                    image_url = CASE WHEN excluded.image_url = '' THEN episodes.image_url \
                                     ELSE excluded.image_url END, \
@@ -601,18 +607,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_duration(&self, episode_id: i64, duration_ms: i64) -> Result<()> {
+    /// Store the duration GStreamer measured for the stream. It replaces the
+    /// feed duration, which is often wrong, and marks the row so a later feed
+    /// refresh does not put the feed value back. Returns whether it changed.
+    pub fn set_duration(&self, episode_id: i64, duration_ms: i64) -> Result<bool> {
         if duration_ms <= 0 {
-            return Ok(());
+            return Ok(false);
         }
         let conn = self.lock();
-        conn.execute(
-            "UPDATE episodes SET duration_ms = ?1 WHERE id = ?2 AND \
-             (duration_ms IS NULL OR duration_ms = 0)",
-            params![duration_ms, episode_id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let changed = conn
+            .execute(
+                "UPDATE episodes SET duration_ms = ?1, duration_measured = 1 WHERE id = ?2 AND (duration_measured = 0 OR duration_ms IS NULL OR duration_ms != ?1)",
+                params![duration_ms, episode_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
     }
 
     /// Mark every episode of a show played. Returns how many changed.
@@ -1883,6 +1892,13 @@ fn migrate(conn: &Connection) -> Result<()> {
     .map_err(|e| e.to_string())?;
     ensure_column(conn, "shows", "image_url", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(conn, "episodes", "image_url", "TEXT NOT NULL DEFAULT ''")?;
+    // 1 once GStreamer measured the duration of the current audio file.
+    ensure_column(
+        conn,
+        "episodes",
+        "duration_measured",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     // Startup lists. Partial indexes match the WHERE clauses in continue_list,
     // new_list and downloads. A steady-state open only reads sqlite_master.
     // EXPLAIN QUERY PLAN is checked in the unit test.
@@ -2769,6 +2785,207 @@ mod tests {
             .collect();
         assert_eq!(found.iter().map(|e| e.id).collect::<Vec<_>>(), expected);
         assert!(found.len() >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn duration_feed(guid: &str, audio: &str, duration_ms: Option<i64>) -> ParsedFeed {
+        ParsedFeed {
+            title: "Durations".into(),
+            description: String::new(),
+            site_url: String::new(),
+            image_url: String::new(),
+            author: String::new(),
+            episodes: vec![ParsedEpisode {
+                guid: guid.into(),
+                title: "Episode".into(),
+                description: String::new(),
+                audio_url: audio.into(),
+                mime: "audio/mpeg".into(),
+                duration_ms,
+                published: 1,
+                image_url: String::new(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            }],
+        }
+    }
+
+    fn temp_store(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!(
+            "lytt-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn measured_duration_replaces_a_short_feed_duration_and_survives_refresh() {
+        let (dir, store) = temp_store("measured-duration");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        let feed = duration_feed("d1", "https://example.com/d1.mp3", Some(2_400_000));
+        store.apply_feed(show, &feed).unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        // GStreamer measures 60 min where the feed said 40.
+        assert!(store.set_duration(id, 3_600_000).unwrap());
+        assert_eq!(
+            store.episode(id).unwrap().unwrap().duration_ms,
+            Some(3_600_000)
+        );
+        // Same value again: nothing changes.
+        assert!(!store.set_duration(id, 3_600_000).unwrap());
+        assert!(!store.set_duration(id, 0).unwrap());
+        // A feed refresh with the short value keeps the measured one.
+        store.apply_feed(show, &feed).unwrap();
+        assert_eq!(
+            store.episode(id).unwrap().unwrap().duration_ms,
+            Some(3_600_000)
+        );
+        // A replaced audio file takes the new feed duration.
+        let replaced = duration_feed("d1", "https://example.com/d1-v2.mp3", Some(2_500_000));
+        store.apply_feed(show, &replaced).unwrap();
+        assert_eq!(
+            store.episode(id).unwrap().unwrap().duration_ms,
+            Some(2_500_000)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_refresh_still_updates_an_unmeasured_duration() {
+        let (dir, store) = temp_store("feed-duration");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(2_400_000)),
+            )
+            .unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(2_460_000)),
+            )
+            .unwrap();
+        assert_eq!(
+            store.episode(id).unwrap().unwrap().duration_ms,
+            Some(2_460_000)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn position_past_a_short_feed_duration_survives_save_and_reopen() {
+        let (dir, store) = temp_store("short-duration-position");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(2_400_000)),
+            )
+            .unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        // 50 minutes in, while the feed says 40.
+        store.save_position(id, 3_000_000, false, 1.0).unwrap();
+        assert_eq!(store.episode(id).unwrap().unwrap().position_ms, 3_000_000);
+        assert_eq!(store.now_playing().unwrap().position_ms, 3_000_000);
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let saved = store.episode(id).unwrap().unwrap();
+        assert_eq!(saved.position_ms, 3_000_000);
+        assert_eq!(
+            playback::resume_position(saved.position_ms, saved.duration_ms, saved.played),
+            3_000_000
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_near_the_end_keeps_the_position_across_reopen() {
+        let (dir, store) = temp_store("pause-near-end");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(3_600_000)),
+            )
+            .unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        // Periodic save 15 s before the end marks it played but keeps the position.
+        assert!(store.save_position(id, 3_585_000, false, 1.0).unwrap());
+        store.record(id, Transport::Pause, false, 1.0).unwrap();
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let saved = store.episode(id).unwrap().unwrap();
+        assert!(saved.played);
+        assert_eq!(saved.position_ms, 3_585_000);
+        assert_eq!(store.now_playing().unwrap().episode_id, Some(id));
+        assert_eq!(
+            playback::resume_position(saved.position_ms, saved.duration_ms, saved.played),
+            3_585_000
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_of_stream_stores_zero_so_the_next_start_is_from_the_top() {
+        let (dir, store) = temp_store("eos-zero");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(3_600_000)),
+            )
+            .unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        store.save_position(id, 3_585_000, false, 1.0).unwrap();
+        store.record(id, Transport::End, false, 1.0).unwrap();
+        let saved = store.episode(id).unwrap().unwrap();
+        assert!(saved.played);
+        assert_eq!(saved.position_ms, 0);
+        assert_eq!(store.now_playing().unwrap().position_ms, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn periodic_saves_move_the_position_forward_while_playing() {
+        let (dir, store) = temp_store("periodic-save");
+        let show = store
+            .subscribe("https://example.com/d.xml", "Durations")
+            .unwrap();
+        store
+            .apply_feed(
+                show,
+                &duration_feed("d1", "https://example.com/d1.mp3", Some(3_600_000)),
+            )
+            .unwrap();
+        let id = store.episodes_for_show(show).unwrap()[0].id;
+        // Simulated 5 s flushes over 25 minutes, as during background playback.
+        for step in 1..=300 {
+            store.save_position(id, step * 5_000, false, 1.0).unwrap();
+        }
+        drop(store);
+        // Killed without a clean shutdown: the last flush is what is restored.
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.episode(id).unwrap().unwrap().position_ms, 1_500_000);
+        assert_eq!(store.now_playing().unwrap().position_ms, 1_500_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -256,11 +256,26 @@ impl Player {
 
     pub fn set_rate(&self, rate: f64) {
         let rate = playback::clamp_speed(rate);
+        // Setting the rate seeks, and that seek used the cached position.
+        // `load_episode` opens the URI, sets the rate and then queues the
+        // resume seek; the startup restore sets the rate once more after
+        // that. When the resume seek was still waiting for the stream to
+        // preroll, the cache was 0 and this seek threw the resume away, so
+        // the episode started from the beginning. A rate that does not
+        // change needs no seek, and a seek that is still pending carries the
+        // new rate itself.
+        if (self.rate.get() - rate).abs() < f64::EPSILON {
+            return;
+        }
         self.rate.set(rate);
+        if self.pending_seek.get().is_some() {
+            return;
+        }
+        let current = self.position_ms().max(0);
         if self.mode.get() == Mode::Play {
-            self.seek_now(self.position.get().max(0));
+            self.seek_now(current);
         } else if self.mode.get() == Mode::Pcm {
-            let pos = self.position.get().max(0) as u64;
+            let pos = current as u64;
             if let Some(pcm) = self.pcm.borrow().as_ref() {
                 let _ = pcm.pipeline.seek(
                     rate,
@@ -830,5 +845,178 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(path, bytes).unwrap();
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lytt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn near(player: &Player, target: i64, slack: i64) -> bool {
+        player.wait_until(
+            |p| (p.position_ms() - target).abs() < slack,
+            Duration::from_secs(8),
+        )
+    }
+
+    #[test]
+    fn startup_rate_call_keeps_a_resume_seek_that_is_still_pending() {
+        let dir = temp_dir("rate-pending");
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 8_000, 6);
+        let player = Player::new(SinkPref::Fake).expect("player");
+        player.open(&file_uri(&wav)).expect("open");
+        // Right after open the stream has not prerolled, so the resume seek
+        // stays pending. The startup restore then sets the rate again.
+        player.queue_seek(3_000);
+        player.set_rate(1.0);
+        assert!(
+            player.wait_until(
+                |p| p.duration_ms().unwrap_or(0) > 2_000,
+                Duration::from_secs(12)
+            ),
+            "duration never arrived"
+        );
+        assert!(
+            near(&player, 3_000, 400),
+            "resume was lost, position {} ms",
+            player.position_ms()
+        );
+        // Loading also sets the rate before the resume seek is queued.
+        player.open(&file_uri(&wav)).expect("reopen");
+        player.set_rate(1.0);
+        player.queue_seek(2_500);
+        player.set_rate(1.0);
+        assert!(
+            near(&player, 2_500, 400),
+            "resume was lost, position {} ms",
+            player.position_ms()
+        );
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_the_rate_keeps_the_current_position() {
+        let dir = temp_dir("rate-change");
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 8_000, 8);
+        let player = Player::new(SinkPref::Fake).expect("player");
+        player.open(&file_uri(&wav)).expect("open");
+        assert!(
+            player.wait_until(
+                |p| p.duration_ms().unwrap_or(0) > 2_000,
+                Duration::from_secs(12)
+            ),
+            "duration never arrived"
+        );
+        player.queue_seek(1_000);
+        assert!(near(&player, 1_000, 400));
+        player.play();
+        assert!(player.wait_until(|p| p.position_ms() > 3_000, Duration::from_secs(10)));
+        player.pause();
+        let before = player.position_ms();
+        // Paused, as after a resume: changing speed must not jump back to
+        // the position where playback started.
+        player.set_rate(1.5);
+        std::thread::sleep(Duration::from_millis(300));
+        let after = player.position_ms();
+        assert!(
+            (after - before).abs() < 500,
+            "speed change moved {before} -> {after}"
+        );
+        assert!((player.rate() - 1.5).abs() < 1e-9);
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_near_the_end_resumes_near_the_end_after_reopen() {
+        let dir = temp_dir("near-end-reopen");
+        let wav = dir.join("tone.wav");
+        write_tone(&wav, 8_000, 10);
+        let store = Store::open(&dir).unwrap();
+        let show = store
+            .subscribe("https://example.com/tone.xml", "Tone")
+            .unwrap();
+        let feed = crate::model::ParsedFeed {
+            title: "Tone".into(),
+            description: String::new(),
+            site_url: String::new(),
+            image_url: String::new(),
+            author: String::new(),
+            episodes: vec![crate::model::ParsedEpisode {
+                guid: "tone".into(),
+                title: "Tone".into(),
+                description: String::new(),
+                audio_url: file_uri(&wav),
+                mime: "audio/wav".into(),
+                // Feed duration far too short, as real feeds sometimes are.
+                duration_ms: Some(4_000),
+                published: 0,
+                image_url: String::new(),
+                chapters_url: String::new(),
+                chapters: Vec::new(),
+            }],
+        };
+        store.apply_feed(show, &feed).unwrap();
+        let episode = store.episodes_for_show(show).unwrap().remove(0);
+        let player = Player::new(SinkPref::Fake).expect("player");
+        player.open(&file_uri(&wav)).expect("open");
+        assert!(
+            player.wait_until(
+                |p| p.duration_ms().unwrap_or(0) > 9_000,
+                Duration::from_secs(12)
+            ),
+            "duration never arrived, pcm={}",
+            player.using_pcm()
+        );
+        let measured = player.duration_ms().unwrap();
+        store.set_duration(episode.id, measured).unwrap();
+        // Pause in the last second: inside the played zone.
+        let pause_at = measured - 300;
+        player.seek_ms(pause_at);
+        assert!(near(&player, pause_at, 400));
+        player.pause();
+        store
+            .save_position(episode.id, player.position_ms(), false, 1.0)
+            .unwrap();
+        drop(player);
+        drop(store);
+
+        // Next launch: restore paused, then set the rate as startup does.
+        let store = Store::open(&dir).unwrap();
+        let saved = store.episode(episode.id).unwrap().unwrap();
+        assert!(saved.played, "near the end is marked played");
+        let start =
+            crate::playback::resume_position(saved.position_ms, saved.duration_ms, saved.played);
+        assert!(
+            (start - pause_at).abs() < 400,
+            "resume position {start}, paused at {pause_at}"
+        );
+        let again = Player::new(SinkPref::Fake).expect("reopen");
+        again.open(&file_uri(&wav)).expect("reopen file");
+        again.set_rate(1.0);
+        again.queue_seek(start);
+        again.set_rate(1.0);
+        assert!(
+            near(&again, pause_at, 500),
+            "restored {} vs paused {pause_at}",
+            again.position_ms()
+        );
+        again.play();
+        assert!(
+            again.wait_until(|p| p.position_ms() > pause_at + 100, Duration::from_secs(8))
+                || again.position_ms() >= pause_at
+        );
+        assert!(
+            again.position_ms() > pause_at - 500,
+            "play restarted from {}",
+            again.position_ms()
+        );
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

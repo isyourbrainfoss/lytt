@@ -902,3 +902,45 @@ The show page has a search toggle in the header bar and a `GtkSearchBar` below i
 ### Rollback
 
 Revert this entry's commit.
+
+## Playback position, duration and pause near the end (unreleased)
+
+### What
+
+Three reports from 2026-12-23: the saved position was at least 20 minutes behind, elapsed time showed longer than the total, and pausing near the end and pressing play started the episode from 0.
+
+Position:
+
+- `playback::clamp_position` no longer cuts a position down to the stored duration. `Store::record` used it for every tick, seek and skip, so once the playhead passed a feed duration that was shorter than the audio, every save stored the feed length. From then on the saved position stood still while listening continued.
+- `Player::set_rate` no longer seeks when the rate does not change, and does not seek while a resume seek is still waiting for the stream to preroll. Setting the rate seeks, and it used the cached position. `load_episode` opens the URI, sets the rate and queues the resume seek. The startup restore (`show_saved_episode(true)`) set the rate once more after that. On a network stream the resume seek is usually still pending at that point, the cache is 0, and the extra seek to 0 cancelled the resume, so the restored episode started from the beginning. A real speed change now seeks to the queried position instead of the cached one.
+
+Duration:
+
+- `Store::set_duration` stores the duration GStreamer reports even when the row already has a feed duration, and sets the new column `episodes.duration_measured`. A feed refresh keeps a measured duration unless the episode's audio URL changed, in which case the new feed duration is taken. Before, the measured duration was only stored when the feed had none, and `note_duration` kept the feed value in memory.
+- The Now playing total, the MPRIS length, the episode rows and the details page use `playback::effective_duration`, which is never shorter than the position. The progress bars already used that.
+
+Pause near the end:
+
+- `playback::resume_position` keeps the saved position even when the episode is marked played or the position is in the played zone (95 %, or the last 30 s). It returns 0 only for a played episode whose position equals its duration, which is how versions up to 0.1.7 stored an episode that ran to the end.
+- `Transport::End` (end of stream) now stores position 0 and played. `on_eos` rewinds the pipeline to 0 and marks the loaded episode as ended, so a later flush cannot write the end position back.
+- Play on the loaded episode (`toggle_play`, also MPRIS Play and PlayPause) starts from 0 only when that ended flag is set. Before, it seeked to 0 whenever the position was in the played zone.
+- `load_episode` still writes the start position back when it differs, which now only happens for a finished episode.
+
+### Why and trade-offs
+
+- Feed durations are often shorter than the audio (dynamic ads, VBR MP3 without a correct header, replaced files). Cutting the saved position to that value explains a saved position that is far behind, and once it was cut, a later start saw "at the end" and began from 0. The startup rate seek explains a restored episode that begins from 0 as well.
+- Periodic saves already ran every 5 seconds while audio plays, also with the window hidden, and on pause, seek, close, shutdown, SIGINT and SIGTERM. Position queries returned no value, not 0, while buffering or seeking in local checks with playbin, and the player then keeps its cached position. Sync applies a remote position only when it is strictly newer, and never to the episode that is playing. Feed refresh does not touch `position_ms`.
+- A position is no longer capped at the end by the store. A skip past the end runs into the end of the stream, which handles it.
+- Marking played by hand still resets the position to 0, so that episode starts from the top.
+- An episode paused at exactly its stored duration and marked played starts from 0 after a restart, because it cannot be told apart from an old finished row.
+
+### Files
+
+- `src/playback.rs`
+- `src/player.rs`
+- `src/store.rs`
+- `src/window.rs`
+
+### Rollback
+
+Revert this entry's commit. The `duration_measured` column can stay; older versions ignore it.
